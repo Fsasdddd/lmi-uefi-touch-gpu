@@ -1,8 +1,12 @@
 # Redmi K30 Pro / lmi：UEFI、触控与 Adreno 650 GPU 移植
 
-**公开源码版 [v81](https://github.com/Fsasdddd/lmi-uefi-touch-gpu/releases/tag/v81) · 2026-11-29**
+## 公开源码版 v81 · 2026-11-29
 
-v81 发布家庭 Wi-Fi 入网兼容补丁，已在一台使用 WPA2 混合加密的家庭路由器上通过实机验证。首扫延迟和文件 App 浏览空白仍在排查。[查看实测摘要与补丁](docs/STATUS-2026-11-29.zh-CN.md)
+- **Wi-Fi 可连接并上网**。Redmi K30 Pro 实机成功加入采用 WPA2 混合加密的家庭路由器，Safari 可以打开网页。
+- **实体按键恢复**。实机确认音量加、音量减和电源键均能正常响应。
+- **电池电量恢复显示**。实机确认 iOS 能正常显示电量。
+
+Wi-Fi 首扫启动慢和文件 App 浏览空白仍在排查。[查看实测摘要与补丁](docs/STATUS-2026-11-29.zh-CN.md)
 
 面向 Xiaomi Redmi K30 Pro（lmi / SM8250）运行 HackiOS / XNU / iOS 16.5 的源码与处理原理。公开 UEFI 平台移植、FT3518 / HID 触控、Adreno 650 / Mesa Freedreno，以及截至 v80 的完整帧 GPU 复制、缓存所有权、CPU 请求与异步 DPU 显示工具。
 
@@ -35,6 +39,9 @@ DPU异步计数中的 `pending=18446744073709551615` 是有符号 `-1`（无待�
 
 | 内容 | 入口 |
 | --- | --- |
+| Wi-Fi 联网 | [能力位补丁](patches/lmi-wifi-mixed-cipher-capabilities.patch) · [实机记录](docs/STATUS-2026-11-29.zh-CN.md#家庭-wi-fi-入网) |
+| 实体按键 | [音量键和电源键实机记录](docs/STATUS-2026-11-29.zh-CN.md#实体按键) |
+| 电池电量 | [电量显示实机记录](docs/STATUS-2026-11-29.zh-CN.md#电池电量) |
 | v80异步呈现 | [实现](tools/lmi-display-async-v80.c) · [接口](tools/lmi-display-async-v80.h) · [构建器](tools/build-lmi-display-async-v80.py) |
 | 并发与原生代码检查 | [主机测试](tools/check-lmi-display-async-v80.c) · [ARM64检查](tools/check-lmi-display-async-v80-native.py) · [独立审查](tools/review-lmi-display-async-v80-v2.py) |
 | 实机准入与分析 | [准入](tools/lmi_display_v80_policy.py) · [分析器](tools/analyze-lmi-display-v80.py) · [实机摘要](evidence/v80-touch-gpu.json) |
