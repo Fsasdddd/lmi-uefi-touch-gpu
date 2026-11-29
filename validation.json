@@ -21,7 +21,7 @@
     "V58_async_GPU": "PASS: 41 scenarios; ASan/UBSan",
     "HID_initial_retry": "PASS: 1350 cases, at most 3 native calls; ASan/UBSan"
   },
-  "current_public_version": "v72b",
+  "current_public_version": "v81",
   "checks": {
     "V72_ARM64_loop": "PASS: 15 actual ARM64 loop cases; independent Capstone decode, Unicorn execution and exact whole-image restoration; local ignored binary inputs used",
     "V72_saved_observations": "PASS: public parser reproduces original GPU/DPU observations and strict admission",
@@ -48,5 +48,12 @@
     "historical_frozen_files_verified": 3967,
     "overall_hardware_result": "INCOMPLETE",
     "performance_verified": false
+  },
+  "v81_source_release": {
+    "published_on": "2026-11-29",
+    "wifi_capability_patch_applies_to": "8e61187098f2c26c5daee8f9f72b6416aa64b9ab",
+    "mixed_cipher_hardware_join_observed": true,
+    "hardware_rerun_for_release": false,
+    "hardware_evidence_summary": "docs/STATUS-2026-11-29.zh-CN.md"
   }
 }
