@@ -1,0 +1,1580 @@
+diff --git a/tools/mk-wifi-sae.py b/tools/mk-wifi-sae.py
+new file mode 100644
+--- /dev/null
++++ b/tools/mk-wifi-sae.py
+@@ -0,0 +1,119 @@
++#!/usr/bin/env python3
++"""Build shared SAE crypto for the lmi ath11k port, or run its host checks."""
++from pathlib import Path
++import argparse
++import concurrent.futures
++import hashlib
++import os
++import shlex
++import shutil
++import subprocess
++
++ROOT = Path(__file__).resolve().parents[1]
++B = ROOT / 'xnu-deps/build/sae'
++W = ROOT / 'wifi/lx'
++CACHE = B / 'cache'
++SOURCES = {
++    'hostap': ('wpa_supplicant-2.11.tar.gz', 'https://w1.fi/releases/wpa_supplicant-2.11.tar.gz',
++               '912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a'),
++    'mbedtls': ('mbedtls-3.6.7.tar.bz2', 'https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.7/mbedtls-3.6.7.tar.bz2',
++                'a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6'),
++}
++
++
++def run(args, **kw):
++    return subprocess.run([str(x) for x in args], check=True, **kw)
++
++
++def archive(name):
++    filename, url, sha = SOURCES[name]
++    p = CACHE / filename
++    if not p.exists():
++        tmp = p.with_suffix(p.suffix + '.partial')
++        run(['curl', '--fail', '--location', '--max-time', '180', url, '-o', tmp])
++        tmp.replace(p)
++    if hashlib.file_digest(p.open('rb'), 'sha256').hexdigest() != sha:
++        raise RuntimeError(f'Checksum mismatch: {p}')
++    return p
++
++
++def extract(name, strip=1, members=(), patches=()):
++    p = archive(name)
++    out = B / name
++    stamp = SOURCES[name][2] + repr((strip, members)) + hashlib.sha256(b''.join(p.read_bytes() for p in patches)).hexdigest()
++    if (out / '.source').exists() and (out / '.source').read_text() == stamp:
++        return out
++    if out.exists():
++        shutil.rmtree(out)
++    out.mkdir()
++    run(['tar', '-xf', p, '-C', out, f'--strip-components={strip}', *members])
++    for patch in patches:
++        run(['patch', '-s', '--no-backup-if-mismatch', '-d', out, '-p1', '-i', patch])
++    (out / '.source').write_text(stamp)
++    return out
++
++
++def compile_all(jobs):
++    def compile_one(job):
++        source, obj, flags = job
++        command = [*flags, '-MMD', '-MF', str(obj) + '.d', '-c', source, '-o', obj]
++        record = obj.with_suffix('.command')
++        if obj.exists() and record.exists() and record.read_text() == shlex.join(map(str, command)):
++            deps = Path(str(obj) + '.d').read_text().replace('\\\n', ' ').split(':', 1)[1].split()
++            if all(Path(p).exists() and Path(p).stat().st_mtime <= obj.stat().st_mtime for p in deps):
++                return
++        result = subprocess.run(list(map(str, command)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        obj.with_suffix('.err').write_bytes(result.stdout)
++        if result.returncode:
++            obj.unlink(missing_ok=True)
++            raise RuntimeError(f'{source}:\n{result.stdout.decode(errors="replace")}')
++        record.write_text(shlex.join(map(str, command)))
++    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
++        list(pool.map(compile_one, jobs))
++
++
++def sae_build(host):
++    h, m = extract('hostap'), extract('mbedtls')
++    out = B / ('sae-host' if host else 'sae-kernel')
++    out.mkdir(exist_ok=True)
++    flags = shlex.split(os.environ.get('HOSTCC', 'cc') if host else os.environ.get('CC', 'clang'))
++    flags += ['-O2', '-g', '-std=gnu11', '-fno-strict-aliasing', '-DCONFIG_SAE', '-DCONFIG_ECC',
++              '-DCONFIG_NO_STDOUT_DEBUG', '-DCONFIG_NO_WPA_MSG', '-DCONFIG_NO_RANDOM_POOL',
++              f'-DMBEDTLS_CONFIG_FILE="{W}/sae/mbedtls_config.h"', '-include', str(W / 'sae/platform.h')]
++    flags += [f'-I{p}' for p in [W / 'sae', h / 'src', h / 'src/utils', m / 'include', m / 'library']]
++    if host:
++        flags += ['-DLX_SAE_HOST', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
++    else:
++        sdk = Path(os.environ.get('THEOS', str(Path.home() / 'theos'))) / 'sdks/iPhoneOS16.5.sdk'
++        flags += ['-target', 'arm64-apple-ios16.5', '-isysroot', str(sdk), '-mkernel', '-mgeneral-regs-only',
++                  '-ffreestanding', '-fno-builtin', '-D_FORTIFY_SOURCE=0',
++                  f'-DLX_REDWOOD_LX_H="{ROOT}/xnu/files/bsd/sys/redwood_lx.h"']
++    files = [m / 'library' / f'{n}.c' for n in
++             'bignum bignum_core bignum_mod bignum_mod_raw constant_time ecp ecp_curves platform platform_util sha256 aes cipher cipher_wrap cmac'.split()]
++    files += [h / 'src' / f'{n}.c' for n in
++              'common/sae common/dragonfly crypto/sha256 crypto/sha256-prf crypto/sha256-kdf utils/wpabuf'.split()]
++    files += [W / 'sae' / f'{n}.c' for n in 'platform crypto sae'.split()]
++    jobs = [(p, out / f'{i}-{p.stem}.o', flags) for i, p in enumerate(files)]
++    compile_all(jobs)
++    return [obj for _, obj, _ in jobs], flags
++
++
++def main():
++    parser = argparse.ArgumentParser(description='Build shared SAE crypto for ath11k or execute host protocol checks')
++    parser.add_argument('--host-test', action='store_true')
++    args = parser.parse_args()
++    CACHE.mkdir(parents=True, exist_ok=True)
++    objects, flags = sae_build(args.host_test)
++    if args.host_test:
++        fixture = B / 'sae-host/wpa3.inc'
++        with fixture.open('wb') as output:
++            run(['python3', ROOT / 'tools/wpa-test/reference_wpa3.py'], stdout=output)
++        for name, extra in [('test_sae', []), ('test_wpa3', [W / 'src/lx_wpa.c'])]:
++            exe = B / name
++            run([*flags, '-DLX_HAVE_SAE', f'-I{W}/src', f'-I{fixture.parent}', ROOT / 'tools/wpa-test' / (name+'.c'), *extra, *objects, '-o', exe])
++            run([exe])
++    else:
++        (B / 'kernel-objects.txt').write_text('\n'.join(str(p) for p in objects)+'\n')
++        print('Built SAE ARM64 objects:', len(objects))
++if __name__ == '__main__':
++    main()
+diff --git a/tools/wpa-test/reference.py b/tools/wpa-test/reference.py
+--- a/tools/wpa-test/reference.py
++++ b/tools/wpa-test/reference.py
+@@ -41,8 +41,10 @@
+     name = bytes(rnd.randrange(32, 127) for _ in range(rnd.randint(1, 32)))
+     ap, station = bytes([2] + [rnd.randrange(256) for _ in range(5)]), bytes([2] + [rnd.randrange(256) for _ in range(5)])
+     anonce, snonce = rnd.randbytes(32), rnd.randbytes(32)
+-    rsn = bytes.fromhex('30140100000fac040100000fac040100000fac020000')      # CCMP, CCMP, PSK, no capabilities
+-    group, group_index, group2 = rnd.randbytes(16), rnd.randint(1, 3), rnd.randbytes(16)
++    group_cipher = 2 if n % 2 else 4
++    group_length = 32 if group_cipher == 2 else 16
++    rsn = bytes.fromhex(f'30140100000fac{group_cipher:02x}0100000fac040100000fac020000')
++    group, group_index, group2 = rnd.randbytes(group_length), rnd.randint(1, 3), rnd.randbytes(group_length)
+     version = rnd.choice([1, 2])
+     counter = rnd.randrange(1 << 40)
+     replay = lambda k: struct.pack('>Q', counter + k)
+@@ -62,6 +64,9 @@
+     m1 = key_message(version, 0x008a, replay(0), anonce, bytes(8), b'', None)
+     m2 = key_message(version, 0x010a, replay(0), snonce, bytes(8), rsn, kck)
+     m3 = key_message(version, 0x13ca, replay(1), anonce, rsc, wrapped(group, group_index, rsn), kck)
++    wrong_size = bytes(16 if group_length == 32 else 32)
++    m3_wrong_group_size = key_message(version, 0x13ca, replay(1), anonce, rsc,
++                                     wrapped(wrong_size, group_index, rsn), kck)
+     m4 = key_message(version, 0x030a, replay(1), bytes(32), bytes(8), b'', kck)
+     g1 = key_message(version, 0x1382, replay(5), bytes(32), rsc, wrapped(group2, group_index % 3 + 1), kck)
+     g2 = key_message(version, 0x0302, replay(5), bytes(32), bytes(8), b'', kck)
+@@ -70,13 +75,17 @@
+     other_ptk = prf(other, b'Pairwise key expansion', min(ap, station) + max(ap, station) + min(anonce, snonce) + max(anonce, snonce), 48)
+     m3_wrong = key_message(version, 0x13ca, replay(1), anonce, rsc, aes_key_wrap(other_ptk[16:32], bytes(24)), other_ptk[:16])
+ 
++    # The driver's order is TK, local Tx MIC, local Rx MIC.
++    if group_cipher == 2:
++        group = group[:16] + group[24:32] + group[16:24]
++        group2 = group2[:16] + group2[24:32] + group2[16:24]
+     text = ''.join(c_bytes('c%d_%s' % (n, k), v) for k, v in (
+         ('passphrase', passphrase), ('name', name), ('ap', ap), ('station', station), ('snonce', snonce), ('rsn', rsn),
+         ('pmk', pmk), ('tk', tk), ('group', group), ('group2', group2), ('m1', m1), ('m2', m2), ('m3', m3), ('m4', m4),
+-        ('g1', g1), ('g2', g2), ('m3_wrong', m3_wrong)))
++        ('g1', g1), ('g2', g2), ('m3_wrong', m3_wrong), ('m3_wrong_group_size', m3_wrong_group_size)))
+     entry = '{ %s, %d }' % (', '.join('c%d_%s, sizeof(c%d_%s)' % (n, k, n, k) for k in (
+         'passphrase', 'name', 'ap', 'station', 'snonce', 'rsn', 'pmk', 'tk', 'group', 'group2', 'm1', 'm2', 'm3', 'm4', 'g1',
+-        'g2', 'm3_wrong')), group_index)
++        'g2', 'm3_wrong', 'm3_wrong_group_size')), group_index)
+     return text, entry
+ 
+ 
+diff --git a/tools/wpa-test/reference_wpa3.py b/tools/wpa-test/reference_wpa3.py
+new file mode 100644
+--- /dev/null
++++ b/tools/wpa-test/reference_wpa3.py
+@@ -0,0 +1,73 @@
++#!/usr/bin/env python3
++"""Independent SAE PTK, EAPOL and BIP fixtures using hashlib and cryptography."""
++import hashlib
++import hmac
++import struct
++from cryptography.hazmat.primitives.ciphers import algorithms
++from cryptography.hazmat.primitives.cmac import CMAC
++from cryptography.hazmat.primitives.keywrap import aes_key_wrap
++from cryptography.hazmat.primitives.asymmetric import ec
++
++
++def emit(name, data):
++    print(f'static const unsigned char {name}[] = {{' + ','.join(str(x) for x in data) + '};')
++
++
++def cmac(key, data):
++    c = CMAC(algorithms.AES(key))
++    c.update(bytes(data))
++    return c.finalize()
++
++
++pmk = bytes(range(32))
++own, peer = bytes.fromhex('020000000001'), bytes.fromhex('020000000002')
++snonce, anonce = bytes(range(32, 64)), bytes(range(64, 96))
++context = min(own, peer) + max(own, peer) + min(snonce, anonce) + max(snonce, anonce)
++ptk = b''.join(hmac.new(pmk, struct.pack('<H', i) + b'Pairwise key expansion' + context + struct.pack('<H', 384),
++                        hashlib.sha256).digest() for i in (1, 2))[:48]
++kck, kek, tk = ptk[:16], ptk[16:32], ptk[32:]
++rsn = bytes.fromhex('301a0100000fac040100000fac040100000fac08c0000000000fac06')
++gtk, igtk = bytes(range(96, 112)), bytes(range(112, 128))
++key_data = rsn + bytes.fromhex('dd16000fac010100') + gtk + bytes.fromhex('dd1c000fac090400010000000000') + igtk
++if len(key_data) % 8:
++    key_data += b'\xdd' + bytes(7 - len(key_data) % 8)
++
++
++def message(info, replay, nonce, data=b'', sign=False):
++    body = struct.pack('>BHHQ32s16s8s8s16sH', 2, info, 16, replay, nonce, bytes(16), bytes(8), bytes(8), bytes(16), len(data)) + data
++    frame = bytearray(struct.pack('>BBH', 2, 3, len(body)) + body)
++    if sign:
++        frame[81:97] = cmac(kck, frame)
++    return bytes(frame)
++
++
++def rekey(counter, data):
++    if len(data) % 8:
++        data += b'\xdd' + bytes(7 - len(data) % 8)
++    return message(0x1380, counter, bytes(32), aes_key_wrap(kek, data), True)
++
++
++m1 = message(0x88, 1, anonce)
++m2 = message(0x108, 1, snonce, rsn, True)
++m3 = message(0x13c8, 2, anonce, aes_key_wrap(kek, key_data), True)
++m4 = message(0x308, 2, bytes(32), b'', True)
++# The station's replies leave Key Length zero; it is not used to carry the CCMP key size.
++for name in ('m2', 'm4'):
++    frame = bytearray(locals()[name])
++    frame[7:9] = b'\0\0'
++    frame[81:97] = bytes(16)
++    frame[81:97] = cmac(kck, frame)
++    globals()[name] = bytes(frame)
++deauth = bytearray(bytes.fromhex('c0000000ffffffffffff') + peer + peer + bytes(2) + b'\x03\0' +
++                   bytes.fromhex('4c100400020000000000') + bytes(8))
++aad = bytes(deauth[:2]) + bytes(deauth[4:22]) + bytes(deauth[24:])
++deauth[-8:] = cmac(igtk, aad)[:8]
++same_rekey = rekey(3, bytes.fromhex('dd16000fac010100') + gtk + bytes.fromhex('dd1c000fac090400000000000000') + igtk)
++igtk_only = rekey(4, bytes.fromhex('dd1c000fac090400000000000000') + igtk)
++bad_kde = rekey(5, bytes.fromhex('dd16000fac010100') + bytes(range(16)) + b'\x30\xff')
++for name in ('pmk', 'own', 'peer', 'snonce', 'rsn', 'tk', 'gtk', 'igtk', 'm1', 'm2', 'm3', 'm4', 'deauth',
++             'same_rekey', 'igtk_only', 'bad_kde'):
++    emit(name, locals()[name])
++for scalar in (1, 2):
++    p = ec.derive_private_key(scalar, ec.SECP256R1()).public_key().public_numbers()
++    emit(f'point{scalar}', p.x.to_bytes(32, 'big') + p.y.to_bytes(32, 'big'))
+diff --git a/tools/wpa-test/test_sae.c b/tools/wpa-test/test_sae.c
+new file mode 100644
+--- /dev/null
++++ b/tools/wpa-test/test_sae.c
+@@ -0,0 +1,63 @@
++/* Exercise hostap SAE through the same adapter used on the phone. */
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "utils/includes.h"
++#include "utils/common.h"
++#include "crypto/crypto.h"
++#include "sae.h"
++#include "wpa3.inc"
++
++static void arithmetic(void)
++{
++	struct crypto_bignum *two=crypto_bignum_init_uint(2), *exponent=crypto_bignum_init_uint(3), *mod=crypto_bignum_init_uint(17);
++	assert(two&&exponent&&mod);
++	assert(!crypto_bignum_exptmod(two,exponent,mod,exponent));
++	unsigned char out[64];assert(crypto_bignum_to_bin(exponent,out,sizeof(out),1)==1&&out[0]==8);
++	struct crypto_ec *e=crypto_ec_init(19);assert(e&&!crypto_ec_init(20));
++	struct crypto_ec_point *g=crypto_ec_point_from_bin(e,point1), *result=crypto_ec_point_init(e);assert(g&&result);
++	assert(!crypto_ec_point_mul(e,g,two,result));
++	assert(!crypto_ec_point_to_bin(e,result,out,out+32)&&!memcmp(out,point2,64));
++	memset(out,0,sizeof(out));assert(!crypto_ec_point_from_bin(e,out));
++	crypto_ec_point_deinit(g,1);crypto_ec_point_deinit(result,1);crypto_ec_deinit(e);
++	crypto_bignum_deinit(two,1);crypto_bignum_deinit(exponent,1);crypto_bignum_deinit(mod,1);
++}
++
++static void exchange(int h2e, int wrong)
++{
++	const unsigned char a[6] = { 2, 0, 0, 0, 0, 1 }, b[6] = { 2, 0, 0, 0, 0, 2 };
++	const unsigned char name[] = "SAE test", password[] = "known test password", bad[] = "wrong test password";
++	struct lx_sae *one = lx_sae_new(a, b, name, sizeof(name)-1, password, sizeof(password)-1, h2e);
++	struct lx_sae *two = lx_sae_new(b, a, name, sizeof(name)-1, wrong ? bad : password, sizeof(password)-1, h2e);
++	if (!one || !two) fprintf(stderr, "SAE creation failed: h2e=%d wrong=%d\n", h2e, wrong);
++	assert(one && two);
++	unsigned char c1[1024], c2[1024], f1[128], f2[128], k1[32], k2[32], id1[16], id2[16];
++	unsigned n1=sizeof(c1), n2=sizeof(c2), l1=sizeof(f1), l2=sizeof(f2);
++	assert(!lx_sae_commit(one, NULL, 0, c1, &n1));
++	assert(!lx_sae_commit(two, NULL, 0, c2, &n2));
++	assert(n1>=98 && n2>=98);
++	assert(lx_sae_accept_commit(one, c1, n1)); /* reflected commit */
++	assert(!lx_sae_accept_commit(one, c2, n2));
++	assert(!lx_sae_accept_commit(two, c1, n1));
++	assert(!lx_sae_confirm(one, f1, &l1) && l1==34);
++	assert(!lx_sae_confirm(two, f2, &l2) && l2==34);
++	if (wrong) {
++		assert(lx_sae_accept_confirm(one, f2, l2, k1, id1));
++		assert(lx_sae_accept_confirm(two, f1, l1, k2, id2));
++	} else {
++		f2[5]^=1; assert(lx_sae_accept_confirm(one, f2, l2, k1, id1)); f2[5]^=1;
++		assert(!lx_sae_accept_confirm(one, f2, l2, k1, id1));
++		assert(!lx_sae_accept_confirm(two, f1, l1, k2, id2));
++		assert(!memcmp(k1, k2, 32) && !memcmp(id1, id2, 16));
++	}
++	memset(c1, 0, sizeof(c1)); c1[0]=19;
++	assert(lx_sae_accept_commit(one, c1, 98)); /* invalid scalar and point */
++	assert(lx_sae_accept_commit(one, c1, 1));
++	lx_sae_delete(one); lx_sae_delete(two);
++}
++int main(void)
++{
++	arithmetic();
++	for (unsigned i=0;i<3;i++) for (int h2e=0;h2e<2;h2e++) { exchange(h2e, 0); exchange(h2e, 1); }
++	puts("PASS: SAE group 19 H&P/H2E, matching PMK/PMKID, wrong password, reflection, corrupt confirm and malformed points");
++}
+diff --git a/tools/wpa-test/test_wpa.c b/tools/wpa-test/test_wpa.c
+--- a/tools/wpa-test/test_wpa.c
++++ b/tools/wpa-test/test_wpa.c
+@@ -54,6 +54,7 @@
+ 	const unsigned char *g1; size_t g1_length;
+ 	const unsigned char *g2; size_t g2_length;
+ 	const unsigned char *m3_wrong; size_t m3_wrong_length;
++	const unsigned char *m3_wrong_group_size; size_t m3_wrong_group_size_length;
+ 	unsigned group_index;
+ };
+ 
+@@ -162,6 +163,7 @@
+ 		memcpy(wpa.own_nonce, h->snonce, 32);
+ 		wpa.rsn = h->rsn;
+ 		wpa.rsn_length = (unsigned)h->rsn_length;
++		wpa.group_cipher = h->rsn[7];
+ 
+ 		/* a signed message before any message 1 */
+ 		check(lx_wpa_message(&wpa, h->m3, (unsigned)h->m3_length, reply, &length, &why) == LX_WPA_BAD, "message 3 first is refused",
+@@ -177,10 +179,14 @@
+ 		spoiled[AT_DATA + 3] ^= 0x40;
+ 		check(lx_wpa_message(&wpa, spoiled, (unsigned)h->m3_length, reply, &length, &why) == LX_WPA_BAD,
+ 		    "message 3 with a bit turned is refused", (int)n);
++		check(lx_wpa_message(&wpa, h->m3_wrong_group_size, (unsigned)h->m3_wrong_group_size_length,
++		    reply, &length, &why) == LX_WPA_BAD && !wpa.replay_known && wpa.group_length == 0,
++		    "authenticated GTK for the wrong cipher is refused without committing the replay counter", (int)n);
+ 
+ 		check(lx_wpa_message(&wpa, h->m3, (unsigned)h->m3_length, reply, &length, &why) == LX_WPA_KEYS &&
+ 		    length == h->m4_length && memcmp(reply, h->m4, length) == 0, "message 4 is the reference's", (int)n);
+-		check(wpa.group_length == 16 && memcmp(wpa.group, h->group, 16) == 0 && wpa.group_index == h->group_index,
++		check(wpa.group_length == h->group_length && memcmp(wpa.group, h->group, h->group_length) == 0 &&
++		    wpa.group_index == h->group_index,
+ 		    "the group key and its number are the reference's", (int)n);
+ 		check(memcmp(wpa.group_counter, h->m3 + AT_RSC, 8) == 0, "the group key's packet number is message 3's", (int)n);
+ 
+@@ -192,7 +198,8 @@
+ 		check(lx_wpa_message(&wpa, h->g1, (unsigned)h->g1_length, reply, &length, &why) == LX_WPA_GROUP &&
+ 		    length == h->g2_length && memcmp(reply, h->g2, length) == 0, "the answer to a new group key is the reference's",
+ 		    (int)n);
+-		check(memcmp(wpa.group, h->group2, 16) == 0 && wpa.group_index == h->group_index % 3 + 1,
++		check(wpa.group_length == h->group2_length && memcmp(wpa.group, h->group2, h->group2_length) == 0 &&
++		    wpa.group_index == h->group_index % 3 + 1,
+ 		    "the new group key and its number are the reference's", (int)n);
+ 
+ 		/* a network that wants another kind of key management says so in the descriptor's version */
+diff --git a/tools/wpa-test/test_wpa3.c b/tools/wpa-test/test_wpa3.c
+new file mode 100644
+--- /dev/null
++++ b/tools/wpa-test/test_wpa3.c
+@@ -0,0 +1,41 @@
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "lx_wpa.h"
++#include "wpa3.inc"
++
++int main(void)
++{
++	struct lx_wpa w = { .sae = 1, .group_cipher = LX_WPA_GROUP_CCMP };
++	memcpy(w.pmk, pmk, 32); memcpy(w.own, own, 6); memcpy(w.peer, peer, 6); memcpy(w.own_nonce, snonce, 32);
++	w.rsn = rsn; w.rsn_length = sizeof(rsn);
++	unsigned char reply[LX_WPA_REPLY_MOST], wrong[sizeof(m3)], f[sizeof(deauth)]; unsigned n; const char *why;
++	assert(lx_wpa_message(&w, m1, sizeof(m1), reply, &n, &why) == LX_WPA_ANSWER);
++	assert(n == sizeof(m2) && !memcmp(reply, m2, n) && !memcmp(w.pairwise, tk, 16));
++	memcpy(wrong, m3, sizeof(m3)); wrong[81] ^= 1;
++	assert(lx_wpa_message(&w, wrong, sizeof(wrong), reply, &n, &why) == LX_WPA_BAD);
++	assert(lx_wpa_message(&w, m3, sizeof(m3), reply, &n, &why) == LX_WPA_KEYS);
++	assert(n == sizeof(m4) && !memcmp(reply, m4, n));
++	assert(w.igtk_valid && w.igtk_index == 4 && !memcmp(w.igtk, igtk, 16) && !memcmp(w.group, gtk, 16));
++	assert(lx_wpa_message(&w, m3, sizeof(m3), reply, &n, &why) == LX_WPA_BAD);
++	memcpy(f, deauth, sizeof(f)); f[sizeof(f)-1] ^= 1;
++	assert(lx_wpa_mgmt(&w, f, sizeof(f), 0));
++	assert(!lx_wpa_mgmt(&w, deauth, sizeof(deauth), 0));
++	assert(lx_wpa_mgmt(&w, deauth, sizeof(deauth), 0));
++	w.group_counter[0] = 9;
++	assert(lx_wpa_message(&w, same_rekey, sizeof(same_rekey), reply, &n, &why) == LX_WPA_GROUP);
++	assert(w.group_counter[0] == 9 && w.igtk_counter[0] == 2);
++	assert(lx_wpa_message(&w, igtk_only, sizeof(igtk_only), reply, &n, &why) == LX_WPA_GROUP);
++	assert(w.group_counter[0] == 9 && w.igtk_counter[0] == 2);
++	struct lx_wpa before = w;
++	assert(lx_wpa_message(&w, bad_kde, sizeof(bad_kde), reply, &n, &why) == LX_WPA_BAD);
++	assert(!memcmp(&before, &w, sizeof(w)));
++	assert(lx_wpa_message(&w, m1, sizeof(m1), reply, &n, &why) == LX_WPA_BAD);
++	assert(!memcmp(&before, &w, sizeof(w)));
++	f[4] = 2; assert(lx_wpa_mgmt(&w, f, sizeof(f), 0));
++	assert(!lx_wpa_mgmt(&w, f, sizeof(f), 1));
++	for (unsigned i = 0; i < sizeof(m3); i++) {
++		assert(lx_wpa_message(&w, m3, i, reply, &n, &why) != LX_WPA_KEYS);
++	}
++	puts("PASS: independent WPA3 PTK/MIC/M2/M3/M4 vectors, IGTK, BIP, replay and truncation rejection");
++}
+diff --git a/wifi/lx/sae/crypto.c b/wifi/lx/sae/crypto.c
+new file mode 100644
+--- /dev/null
++++ b/wifi/lx/sae/crypto.c
+@@ -0,0 +1,130 @@
++/* hostap crypto.h on Mbed TLS: group 19 (P-256), with XNU's random source. */
++#include "utils/includes.h"
++#include "utils/common.h"
++#include "crypto/crypto.h"
++#include "common/wpa_common.h"
++#include <mbedtls/bignum.h>
++#include <mbedtls/ecp.h>
++#include <mbedtls/sha256.h>
++#include <mbedtls/cipher.h>
++#include <mbedtls/cmac.h>
++
++struct crypto_bignum { mbedtls_mpi n; };
++struct crypto_ec_point { mbedtls_ecp_point p; };
++struct crypto_ec { mbedtls_ecp_group group; struct crypto_bignum a; };
++
++static int rng(void *arg, unsigned char *buf, size_t n) { return lx_sae_random(buf, n); }
++struct crypto_bignum *crypto_bignum_init(void)
++{ struct crypto_bignum *b = os_zalloc(sizeof(*b)); if (b) mbedtls_mpi_init(&b->n); return b; }
++void crypto_bignum_deinit(struct crypto_bignum *b, int clear)
++{ if (b) { mbedtls_mpi_free(&b->n); os_free(b); } }
++struct crypto_bignum *crypto_bignum_init_set(const u8 *data, size_t n)
++{ struct crypto_bignum *b = crypto_bignum_init(); if (b && mbedtls_mpi_read_binary(&b->n, data, n)) { crypto_bignum_deinit(b, 1); b = NULL; } return b; }
++struct crypto_bignum *crypto_bignum_init_uint(unsigned int n)
++{ struct crypto_bignum *b = crypto_bignum_init(); if (b && mbedtls_mpi_lset(&b->n, n)) { crypto_bignum_deinit(b, 1); b = NULL; } return b; }
++int crypto_bignum_to_bin(const struct crypto_bignum *b, u8 *out, size_t size, size_t pad)
++{ size_t n = mbedtls_mpi_size(&b->n); if (n < pad) n = pad; return n > size || mbedtls_mpi_write_binary(&b->n, out, n) ? -1 : (int)n; }
++int crypto_bignum_cmp(const struct crypto_bignum *a, const struct crypto_bignum *b) { return mbedtls_mpi_cmp_mpi(&a->n, &b->n); }
++int crypto_bignum_is_zero(const struct crypto_bignum *a) { return mbedtls_mpi_cmp_int(&a->n, 0) == 0; }
++int crypto_bignum_is_one(const struct crypto_bignum *a) { return mbedtls_mpi_cmp_int(&a->n, 1) == 0; }
++int crypto_bignum_is_odd(const struct crypto_bignum *a) { return mbedtls_mpi_get_bit(&a->n, 0); }
++int crypto_bignum_rand(struct crypto_bignum *a, const struct crypto_bignum *max) { return mbedtls_mpi_random(&a->n, 0, &max->n, rng, NULL); }
++int crypto_bignum_add(const struct crypto_bignum *a, const struct crypto_bignum *b, struct crypto_bignum *c) { return mbedtls_mpi_add_mpi(&c->n, &a->n, &b->n); }
++int crypto_bignum_sub(const struct crypto_bignum *a, const struct crypto_bignum *b, struct crypto_bignum *c) { return mbedtls_mpi_sub_mpi(&c->n, &a->n, &b->n); }
++int crypto_bignum_mod(const struct crypto_bignum *a, const struct crypto_bignum *b, struct crypto_bignum *c) { return mbedtls_mpi_mod_mpi(&c->n, &a->n, &b->n); }
++int crypto_bignum_div(const struct crypto_bignum *a, const struct crypto_bignum *b, struct crypto_bignum *c) { return mbedtls_mpi_div_mpi(&c->n, NULL, &a->n, &b->n); }
++int crypto_bignum_rshift(const struct crypto_bignum *a, int n, struct crypto_bignum *c) { return n < 0 || mbedtls_mpi_copy(&c->n, &a->n) ? -1 : mbedtls_mpi_shift_r(&c->n, n); }
++int crypto_bignum_inverse(const struct crypto_bignum *a, const struct crypto_bignum *mod, struct crypto_bignum *c) { return mbedtls_mpi_inv_mod(&c->n, &a->n, &mod->n); }
++int crypto_bignum_exptmod(const struct crypto_bignum *a, const struct crypto_bignum *b, const struct crypto_bignum *mod, struct crypto_bignum *c)
++{
++	/* hostap permits output to alias its exponent; Mbed TLS does not. */
++	mbedtls_mpi t; mbedtls_mpi_init(&t);
++	int e = mbedtls_mpi_exp_mod(&t, &a->n, &b->n, &mod->n, NULL);
++	if (!e) e = mbedtls_mpi_copy(&c->n, &t);
++	mbedtls_mpi_free(&t); return e;
++}
++int crypto_bignum_addmod(const struct crypto_bignum *a, const struct crypto_bignum *b, const struct crypto_bignum *mod, struct crypto_bignum *c)
++{ return crypto_bignum_add(a, b, c) || crypto_bignum_mod(c, mod, c) ? -1 : 0; }
++int crypto_bignum_mulmod(const struct crypto_bignum *a, const struct crypto_bignum *b, const struct crypto_bignum *mod, struct crypto_bignum *c)
++{ mbedtls_mpi t; mbedtls_mpi_init(&t); int e = mbedtls_mpi_mul_mpi(&t, &a->n, &b->n); if (!e) e = mbedtls_mpi_mod_mpi(&c->n, &t, &mod->n); mbedtls_mpi_free(&t); return e; }
++int crypto_bignum_sqrmod(const struct crypto_bignum *a, const struct crypto_bignum *mod, struct crypto_bignum *c) { return crypto_bignum_mulmod(a, a, mod, c); }
++int crypto_bignum_legendre(const struct crypto_bignum *a, const struct crypto_bignum *p)
++{
++	mbedtls_mpi exponent, value; mbedtls_mpi_init(&exponent); mbedtls_mpi_init(&value);
++	int e = mbedtls_mpi_sub_int(&exponent, &p->n, 1);
++	if (!e) e = mbedtls_mpi_shift_r(&exponent, 1);
++	if (!e) e = mbedtls_mpi_exp_mod(&value, &a->n, &exponent, &p->n, NULL);
++	int result = e ? -2 : mbedtls_mpi_cmp_int(&value, 0) == 0 ? 0 : mbedtls_mpi_cmp_int(&value, 1) == 0 ? 1 : -1;
++	mbedtls_mpi_free(&exponent); mbedtls_mpi_free(&value); return result;
++}
++
++struct crypto_ec *crypto_ec_init(int group)
++{
++	if (group != 19) return NULL;
++	struct crypto_ec *e = os_zalloc(sizeof(*e));
++	if (!e) return NULL;
++	mbedtls_ecp_group_init(&e->group); mbedtls_mpi_init(&e->a.n);
++	if (mbedtls_ecp_group_load(&e->group, MBEDTLS_ECP_DP_SECP256R1) || mbedtls_mpi_sub_int(&e->a.n, &e->group.P, 3)) {
++		mbedtls_ecp_group_free(&e->group); mbedtls_mpi_free(&e->a.n); os_free(e); return NULL;
++	}
++	return e;
++}
++void crypto_ec_deinit(struct crypto_ec *e) { if (e) { mbedtls_ecp_group_free(&e->group); mbedtls_mpi_free(&e->a.n); os_free(e); } }
++size_t crypto_ec_prime_len(struct crypto_ec *e) { return mbedtls_mpi_size(&e->group.P); }
++size_t crypto_ec_prime_len_bits(struct crypto_ec *e) { return mbedtls_mpi_bitlen(&e->group.P); }
++size_t crypto_ec_order_len(struct crypto_ec *e) { return mbedtls_mpi_size(&e->group.N); }
++const struct crypto_bignum *crypto_ec_get_prime(struct crypto_ec *e) { return (const void *)&e->group.P; }
++const struct crypto_bignum *crypto_ec_get_order(struct crypto_ec *e) { return (const void *)&e->group.N; }
++const struct crypto_bignum *crypto_ec_get_a(struct crypto_ec *e) { return &e->a; }
++const struct crypto_bignum *crypto_ec_get_b(struct crypto_ec *e) { return (const void *)&e->group.B; }
++struct crypto_ec_point *crypto_ec_point_init(struct crypto_ec *e)
++{ struct crypto_ec_point *p = os_zalloc(sizeof(*p)); if (p) mbedtls_ecp_point_init(&p->p); return p; }
++void crypto_ec_point_deinit(struct crypto_ec_point *p, int clear) { if (p) { mbedtls_ecp_point_free(&p->p); os_free(p); } }
++int crypto_ec_point_to_bin(struct crypto_ec *e, const struct crypto_ec_point *p, u8 *x, u8 *y)
++{ size_t n = crypto_ec_prime_len(e); return (x && mbedtls_mpi_write_binary(&p->p.MBEDTLS_PRIVATE(X), x, n)) || (y && mbedtls_mpi_write_binary(&p->p.MBEDTLS_PRIVATE(Y), y, n)) ? -1 : 0; }
++struct crypto_ec_point *crypto_ec_point_from_bin(struct crypto_ec *e, const u8 *xy)
++{
++	struct crypto_ec_point *p = crypto_ec_point_init(e); if (!p) return NULL;
++	size_t n = crypto_ec_prime_len(e);
++	if (mbedtls_mpi_read_binary(&p->p.MBEDTLS_PRIVATE(X), xy, n) || mbedtls_mpi_read_binary(&p->p.MBEDTLS_PRIVATE(Y), xy + n, n) ||
++	    mbedtls_mpi_lset(&p->p.MBEDTLS_PRIVATE(Z), 1) || mbedtls_ecp_check_pubkey(&e->group, &p->p)) { crypto_ec_point_deinit(p, 1); return NULL; }
++	return p;
++}
++int crypto_ec_point_add(struct crypto_ec *e, const struct crypto_ec_point *a, const struct crypto_ec_point *b, struct crypto_ec_point *c)
++{ mbedtls_mpi one; mbedtls_mpi_init(&one); int r = mbedtls_mpi_lset(&one, 1); if (!r) r = mbedtls_ecp_muladd(&e->group, &c->p, &one, &a->p, &one, &b->p); mbedtls_mpi_free(&one); return r; }
++int crypto_ec_point_mul(struct crypto_ec *e, const struct crypto_ec_point *p, const struct crypto_bignum *b, struct crypto_ec_point *c)
++{ return mbedtls_ecp_mul(&e->group, &c->p, &b->n, &p->p, rng, NULL); }
++int crypto_ec_point_invert(struct crypto_ec *e, struct crypto_ec_point *p)
++{ return mbedtls_mpi_cmp_int(&p->p.MBEDTLS_PRIVATE(Y), 0) == 0 ? 0 : mbedtls_mpi_sub_mpi(&p->p.MBEDTLS_PRIVATE(Y), &e->group.P, &p->p.MBEDTLS_PRIVATE(Y)); }
++int crypto_ec_point_is_at_infinity(struct crypto_ec *e, const struct crypto_ec_point *p) { return mbedtls_ecp_is_zero((void *)&p->p); }
++int crypto_ec_point_is_on_curve(struct crypto_ec *e, const struct crypto_ec_point *p) { return mbedtls_ecp_check_pubkey(&e->group, &p->p) == 0; }
++int crypto_ec_point_cmp(const struct crypto_ec *e, const struct crypto_ec_point *a, const struct crypto_ec_point *b) { return mbedtls_ecp_point_cmp(&a->p, &b->p); }
++struct crypto_bignum *crypto_ec_point_compute_y_sqr(struct crypto_ec *e, const struct crypto_bignum *x)
++{
++	struct crypto_bignum *y = crypto_bignum_init(), *t = crypto_bignum_init();
++	const struct crypto_bignum *p = crypto_ec_get_prime(e);
++	if (!y || !t || crypto_bignum_sqrmod(x, p, y) || crypto_bignum_mulmod(y, x, p, y) ||
++	    crypto_bignum_mulmod(&e->a, x, p, t) || crypto_bignum_addmod(y, t, p, y) ||
++	    crypto_bignum_addmod(y, crypto_ec_get_b(e), p, y)) { crypto_bignum_deinit(y, 1); y = NULL; }
++	crypto_bignum_deinit(t, 1); return y;
++}
++int sha256_vector(size_t count, const u8 *data[], const size_t *length, u8 *out)
++{
++	mbedtls_sha256_context c; mbedtls_sha256_init(&c); int e = mbedtls_sha256_starts(&c, 0);
++	for (size_t i = 0; !e && i < count; i++) e = mbedtls_sha256_update(&c, data[i], length[i]);
++	if (!e) e = mbedtls_sha256_finish(&c, out);
++	mbedtls_sha256_free(&c); return e;
++}
++int omac1_aes_128_vector(const u8 *key, size_t count, const u8 *data[], const size_t *length, u8 *out)
++{
++	mbedtls_cipher_context_t c; mbedtls_cipher_init(&c);
++	int e = mbedtls_cipher_setup(&c, mbedtls_cipher_info_from_type(MBEDTLS_CIPHER_AES_128_ECB));
++	if (!e) e = mbedtls_cipher_cmac_starts(&c, key, 128);
++	for (size_t i = 0; !e && i < count; i++) e = mbedtls_cipher_cmac_update(&c, data[i], length[i]);
++	if (!e) e = mbedtls_cipher_cmac_finish(&c, out);
++	mbedtls_cipher_free(&c); return e;
++}
++int omac1_aes_128(const u8 *key, const u8 *data, size_t n, u8 *out)
++{ return omac1_aes_128_vector(key, 1, &data, &n, out); }
++const struct dh_group *dh_groups_get(int id) { return NULL; } /* Only the mandatory ECC group 19 is offered. */
++u32 wpa_akm_to_suite(int akm) { return akm == WPA_KEY_MGMT_SAE ? RSN_AUTH_KEY_MGMT_SAE : 0; }
+diff --git a/wifi/lx/sae/mbedtls_config.h b/wifi/lx/sae/mbedtls_config.h
+new file mode 100644
+--- /dev/null
++++ b/wifi/lx/sae/mbedtls_config.h
+@@ -0,0 +1,17 @@
++/* Only the primitives needed by hostap SAE and PMF; randomness comes from XNU. */
++#define MBEDTLS_BIGNUM_C
++/* XNU has no compiler runtime for 128-bit division. */
++#define MBEDTLS_NO_UDBL_DIVISION
++#define MBEDTLS_ECP_C
++#define MBEDTLS_ECP_DP_SECP256R1_ENABLED
++#define MBEDTLS_ECP_NIST_OPTIM
++#define MBEDTLS_SHA256_C
++#define MBEDTLS_AES_C
++#define MBEDTLS_CIPHER_C
++#define MBEDTLS_CMAC_C
++#define MBEDTLS_PLATFORM_C
++#define MBEDTLS_PLATFORM_MEMORY
++#define MBEDTLS_PLATFORM_NO_STD_FUNCTIONS
++#define MBEDTLS_PLATFORM_CALLOC_MACRO lx_sae_calloc
++#define MBEDTLS_PLATFORM_FREE_MACRO lx_sae_free
++
+diff --git a/wifi/lx/sae/platform.c b/wifi/lx/sae/platform.c
+new file mode 100644
+--- /dev/null
++++ b/wifi/lx/sae/platform.c
+@@ -0,0 +1,97 @@
++#include "utils/includes.h"
++#include "utils/common.h"
++#ifdef LX_SAE_HOST
++#include <time.h>
++#else
++#include LX_REDWOOD_LX_H
++int lx_sae_abs(int n) { return n < 0 ? -n : n; }
++#endif
++
++void *lx_sae_malloc(size_t n)
++{
++	if (n > SIZE_MAX - sizeof(size_t)) return NULL;
++#ifdef LX_SAE_HOST
++	size_t *p = calloc(1, sizeof(size_t) + n);
++#else
++	size_t *p = lx_os_alloc(sizeof(size_t) + n);
++#endif
++	if (p) *p++ = n;
++	return p;
++}
++void lx_sae_free(void *ptr)
++{
++	if (!ptr) return;
++	size_t *p = (size_t *)ptr - 1;
++#ifdef LX_SAE_HOST
++	free(p);
++#else
++	lx_os_free(p, sizeof(size_t) + *p);
++#endif
++}
++void *lx_sae_calloc(size_t count, size_t size) { return size && count > SIZE_MAX / size ? NULL : lx_sae_malloc(count * size); }
++void *os_zalloc(size_t n) { return lx_sae_malloc(n); }
++void *lx_sae_realloc(void *old, size_t n)
++{
++	void *p = lx_sae_malloc(n);
++	if (p && old) { size_t was = ((size_t *)old)[-1]; memcpy(p, old, was < n ? was : n); lx_sae_free(old); }
++	return p;
++}
++char *lx_sae_strdup(const char *s) { size_t n = strlen(s) + 1; char *p = lx_sae_malloc(n); if (p) memcpy(p, s, n); return p; }
++void lx_sae_abort(void)
++{
++#ifdef LX_SAE_HOST
++	__builtin_trap();
++#else
++	lx_os_panic("SAE buffer invariant failed");
++#endif
++}
++int lx_sae_random(void *p, size_t n)
++{
++#ifdef LX_SAE_HOST
++	FILE *f = fopen("/dev/urandom", "rb"); if (!f) return -1;
++	int good = fread(p, 1, n, f) == n; fclose(f); return good ? 0 : -1;
++#else
++	lx_os_random(p, n); return 0;
++#endif
++}
++int os_get_random(unsigned char *p, size_t n) { return lx_sae_random(p, n); }
++int random_get_bytes(void *p, size_t n) { return lx_sae_random(p, n); }
++int os_get_reltime(struct os_reltime *t)
++{
++#ifdef LX_SAE_HOST
++	struct timespec now; if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
++	t->sec = now.tv_sec; t->usec = now.tv_nsec / 1000;
++#else
++	unsigned long long us = lx_os_nanoseconds() / 1000; t->sec = us / 1000000; t->usec = us % 1000000;
++#endif
++	return 0;
++}
++void forced_memzero(void *p, size_t n) { volatile unsigned char *v = p; while (n--) *v++ = 0; }
++void bin_clear_free(void *p, size_t n) { if (p) { forced_memzero(p, n); os_free(p); } }
++int os_memcmp_const(const void *a, const void *b, size_t n)
++{ const unsigned char *x = a, *y = b; unsigned diff = 0; while (n--) diff |= *x++ ^ *y++; return diff; }
++void buf_shift_right(u8 *p, size_t n, size_t bits)
++{
++	if (!n || !bits) return;
++	if (bits >= 8) lx_sae_abort();
++	for (size_t i = n - 1; i; i--) p[i] = p[i-1] << (8-bits) | p[i] >> bits;
++	p[0] >>= bits;
++}
++size_t int_array_len(const int *p) { size_t n = 0; while (p && p[n]) n++; return n; }
++int hexstr2bin(const char *s, u8 *out, size_t n)
++{
++	for (size_t i = 0; i < n; i++) {
++		unsigned byte = 0;
++		for (unsigned j = 0; j < 2; j++) {
++			unsigned char c = *s++; unsigned v;
++			if (c >= '0' && c <= '9') v = c-'0';
++			else if (c >= 'a' && c <= 'f') v = c-'a'+10;
++			else if (c >= 'A' && c <= 'F') v = c-'A'+10;
++			else return -1;
++			byte = byte * 16 + v;
++		}
++		out[i] = byte;
++	}
++	return 0;
++}
++
+diff --git a/wifi/lx/sae/platform.h b/wifi/lx/sae/platform.h
+new file mode 100644
+--- /dev/null
++++ b/wifi/lx/sae/platform.h
+@@ -0,0 +1,22 @@
++#ifndef LX_SAE_PLATFORM_H
++#define LX_SAE_PLATFORM_H
++#include <stddef.h>
++#include <stdint.h>
++void *lx_sae_malloc(size_t);
++void *lx_sae_calloc(size_t, size_t);
++void *lx_sae_realloc(void *, size_t);
++void lx_sae_free(void *);
++char *lx_sae_strdup(const char *);
++void lx_sae_abort(void) __attribute__((noreturn));
++int lx_sae_random(void *, size_t);
++#ifndef LX_SAE_HOST
++#define abs lx_sae_abs
++int lx_sae_abs(int);
++#endif
++#define os_malloc lx_sae_malloc
++#define os_realloc lx_sae_realloc
++#define os_free lx_sae_free
++#define os_strdup lx_sae_strdup
++#define abort lx_sae_abort
++#endif
++
+diff --git a/wifi/lx/sae/sae.c b/wifi/lx/sae/sae.c
+new file mode 100644
+--- /dev/null
++++ b/wifi/lx/sae/sae.c
+@@ -0,0 +1,64 @@
++#include "utils/includes.h"
++#include "utils/common.h"
++#include "utils/wpabuf.h"
++#include "common/sae.h"
++#include "common/defs.h"
++#include "crypto/sha256.h"
++#include "crypto/aes_wrap.h"
++#include "sae.h"
++
++struct lx_sae { struct sae_data sae; int h2e, committed; };
++static int groups[] = { 19, 0 };
++struct lx_sae *lx_sae_new(const unsigned char own[6], const unsigned char peer[6],
++    const unsigned char *ssid, unsigned ssid_len, const unsigned char *password, unsigned password_len, int h2e)
++{
++	if (!ssid_len || ssid_len > 32 || !password_len || password_len > 63 || !memcmp(own, peer, 6)) return NULL;
++	struct lx_sae *s = os_zalloc(sizeof(*s)); if (!s) return NULL;
++	s->h2e = !!h2e;
++	int error = sae_set_group(&s->sae, 19);
++	s->sae.akmp = WPA_KEY_MGMT_SAE;
++	if (!error && h2e) {
++		struct sae_pt *pt = sae_derive_pt(groups, ssid, ssid_len, password, password_len, NULL);
++		error = pt ? sae_prepare_commit_pt(&s->sae, pt, own, peer, NULL, NULL) : -1;
++		sae_deinit_pt(pt);
++	} else if (!error) error = sae_prepare_commit(own, peer, password, password_len, &s->sae);
++	if (error) { lx_sae_delete(s); return NULL; }
++	return s;
++}
++void lx_sae_delete(struct lx_sae *s) { if (s) { sae_clear_data(&s->sae); bin_clear_free(s, sizeof(*s)); } }
++static int output(struct wpabuf *b, unsigned char *out, unsigned *size, int error)
++{
++	if (!error && wpabuf_len(b) <= *size) { *size = wpabuf_len(b); memcpy(out, wpabuf_head(b), *size); }
++	else { *size = 0; error = -1; }
++	wpabuf_clear_free(b); return error;
++}
++int lx_sae_commit(struct lx_sae *s, const unsigned char *token, unsigned token_len, unsigned char *out, unsigned *out_len)
++{
++	if (!s || token_len > 255) return -1;
++	struct wpabuf *b = wpabuf_alloc(1024), *t = token_len ? wpabuf_alloc_copy(token, token_len) : NULL;
++	if (!b || (token_len && !t)) { wpabuf_free(b); wpabuf_free(t); return -1; }
++	int e = sae_write_commit(&s->sae, b, t, NULL); wpabuf_free(t);
++	return output(b, out, out_len, e);
++}
++int lx_sae_accept_commit(struct lx_sae *s, const unsigned char *in, unsigned n)
++{
++	if (!s || n < 98 || n > 1024 || in[0] != 19 || in[1]) return -1;
++	u16 error = sae_parse_commit(&s->sae, in, n, NULL, NULL, groups, s->h2e, NULL);
++	if (error || sae_process_commit(&s->sae)) return -1;
++	s->committed = 1; return 0;
++}
++int lx_sae_confirm(struct lx_sae *s, unsigned char *out, unsigned *out_len)
++{
++	if (!s || !s->committed) return -1;
++	struct wpabuf *b = wpabuf_alloc(128); if (!b) return -1;
++	return output(b, out, out_len, sae_write_confirm(&s->sae, b));
++}
++int lx_sae_accept_confirm(struct lx_sae *s, const unsigned char *in, unsigned n, unsigned char pmk[32], unsigned char pmkid[16])
++{
++	if (!s || !s->committed || n != 34 || sae_check_confirm(&s->sae, in, n, NULL)) return -1;
++	memcpy(pmk, s->sae.pmk, 32); memcpy(pmkid, s->sae.pmkid, 16); return 0;
++}
++int lx_sae_prf(const unsigned char pmk[32], const unsigned char *data, unsigned n, unsigned char keys[48])
++{ return sha256_prf(pmk, 32, "Pairwise key expansion", data, n, keys, 48); }
++int lx_sae_cmac(const unsigned char key[16], const unsigned char *data, unsigned n, unsigned char mic[16])
++{ return omac1_aes_128(key, data, n, mic); }
+diff --git a/wifi/lx/sae/sae.h b/wifi/lx/sae/sae.h
+new file mode 100644
+--- /dev/null
++++ b/wifi/lx/sae/sae.h
+@@ -0,0 +1,15 @@
++/* Hostap SAE group 19; payloads exclude the 802.11 authentication header. */
++#ifndef LX_SAE_H
++#define LX_SAE_H
++struct lx_sae;
++struct lx_sae *lx_sae_new(const unsigned char own[6], const unsigned char peer[6],
++    const unsigned char *ssid, unsigned ssid_len, const unsigned char *password, unsigned password_len, int h2e);
++void lx_sae_delete(struct lx_sae *);
++int lx_sae_commit(struct lx_sae *, const unsigned char *token, unsigned token_len, unsigned char *out, unsigned *out_len);
++int lx_sae_accept_commit(struct lx_sae *, const unsigned char *, unsigned);
++int lx_sae_confirm(struct lx_sae *, unsigned char *out, unsigned *out_len);
++int lx_sae_accept_confirm(struct lx_sae *, const unsigned char *, unsigned, unsigned char pmk[32], unsigned char pmkid[16]);
++int lx_sae_prf(const unsigned char pmk[32], const unsigned char *data, unsigned n, unsigned char keys[48]);
++int lx_sae_cmac(const unsigned char key[16], const unsigned char *data, unsigned n, unsigned char mic[16]);
++#endif
++
+diff --git a/wifi/lx/src/lx_80211.c b/wifi/lx/src/lx_80211.c
+--- a/wifi/lx/src/lx_80211.c
++++ b/wifi/lx/src/lx_80211.c
+@@ -34,6 +34,9 @@
+ #include <lx_os.h>
+ #include "lx.h"
+ #include "lx_wpa.h"
++#ifdef LX_HAVE_SAE
++#include "sae.h"
++#endif
+ 
+ int linuxkpi_debug_80211;			/* (which of the headers' own remarks are printed: none) */
+ 
+@@ -102,7 +105,11 @@
+ 	uint16_t answer_status, aid;
+ 	unsigned answer_length;
+ 	uint8_t answer_elements[ELEMENTS_MOST];	/* of the association response */
+-	uint8_t rsn[24];			/* our RSN element, as the association request has it */
++	uint8_t rsn[64];			/* our RSN and optional RSNXE elements */
++	unsigned rsn_length;
++	bool sae, h2e;
++	uint8_t pmkid[16], auth_frame[1024];
++	unsigned auth_length;
+ 	struct lx_wpa wpa;
+ 	volatile int handshake;			/* the last thing lx_wpa_message() said */
+ 	const char *handshake_why;
+@@ -158,6 +165,10 @@
+ 	radio->hw.wiphy = wiphy;
+ 	radio->hw.priv = (uint8_t *)radio + ours;
+ 	radio->work = alloc_ordered_workqueue("wifi-80211", 0);
++	if (radio->work == NULL) {
++		kfree(memory);
++		return (NULL);
++	}
+ 	mutex_init(&wiphy->mtx);
+ 	return (&radio->hw);
+ }
+@@ -707,6 +718,10 @@
+ frame_send(struct lx_radio *radio, struct sk_buff *skb)
+ {
+ 	struct ieee80211_tx_control control = { .sta = radio->sta };
++	if (radio->sae && radio->pairwise_key && ieee80211_is_robust_mgmt_frame(skb)) {
++		skb->data[1] |= 0x40;
++		IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
++	}
+ 
+ 	radio->ops->tx(&radio->hw, &control, skb);
+ }
+@@ -827,16 +842,24 @@
+ 
+ /* A management frame from the access point of the network being joined. */
+ static void
+-management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
++management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, const struct sk_buff *skb)
+ {
+ 	int answer = ANSWER_NONE;
+ 	unsigned status = 0;
+ 
+ 	if (radio->sta == NULL || length < 26 || memcmp(f + 10, radio->target.address, ETH_ALEN) != 0 ||
+-	    memcmp(f + 4, radio->vif->addr, ETH_ALEN) != 0) {
++	    (memcmp(f + 4, radio->vif->addr, ETH_ALEN) != 0 && !(radio->sae && (f[4] & 1)))) {
+ 		return;
+ 	}
++	if (radio->sae && ieee80211_is_robust_mgmt_frame(skb) &&
++	    lx_wpa_mgmt(&radio->wpa, f, length, !!(IEEE80211_SKB_RXCB(skb)->flag & RX_FLAG_DECRYPTED))) return;
+ 	if (f[0] == 0xb0 && length >= 30) {		/* authentication: algorithm, step (2: the answer), status */
++		if (radio->sae) {
++			if (f[24] != 3 || f[25] || length - 26 > sizeof(radio->auth_frame)) return;
++			lx_os_lock();
++			memcpy(radio->auth_frame, f + 26, length - 26); radio->auth_length = length - 26;
++			lx_os_wakeup(&radio->auth_length); lx_os_unlock(); return;
++		}
+ 		status = f[28] | f[29] << 8;
+ 		answer = (f[26] | f[27] << 8) != 2 ? ANSWER_NONE : status == 0 ? ANSWER_AUTHENTICATED : ANSWER_REFUSED;
+ 	} else if (f[0] == 0x10 && length >= 30) {	/* association response: capabilities, status, our number, elements */
+@@ -847,6 +870,13 @@
+ 		radio->answer_length = length - 30 < ELEMENTS_MOST ? length - 30 : ELEMENTS_MOST;
+ 		memcpy(radio->answer_elements, f + 30, radio->answer_length);
+ 		lx_os_unlock();
++	} else if (radio->sae && f[0] == 0xd0 && length >= 28 && f[24] == 8 && f[25] == 0 && radio->pairwise_key) {
++		struct sk_buff *reply; uint8_t *body;
++		if ((reply = frame_new(radio, 28, &body)) != NULL) {
++			body = management(radio, body, 0xd0); body[0] = 8; body[1] = 1;
++			memcpy(body + 2, f + 26, 2); frame_send(radio, reply);
++		}
++		return;
+ 	} else if (f[0] == 0xd0 && length >= 28 && f[24] == 3 && radio->reached >= IEEE80211_STA_ASSOC && lx_os_option("wifi_ba")) {
+ 		/* an action frame, block ack's: ADDBA request (0) or DELBA (2); done on the driver's terms in ba_handle() */
+ 		unsigned tid;
+@@ -903,13 +933,17 @@
+ 	const struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
+ 
+ 	radio->frames++;
++	if (status->flag & RX_FLAG_MMIC_ERROR) {
++		dev_kfree_skb_any(skb);
++		return;
++	}
+ 	if (status->flag & RX_FLAG_8023) {
+ 		ethernet_received(radio, skb);
+ 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
+ 		heard(radio, skb->data, skb->len, status->freq, status->signal);
+ 	} else if (skb->len >= 24 && (skb->data[0] & 0x0c) == 0x00) {
+ 		radio->others++;
+-		management_received(radio, skb->data, skb->len);
++		management_received(radio, skb->data, skb->len, skb);
+ 	} else if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
+ 		ethernet_received(radio, skb);
+ 	} else {
+@@ -958,16 +992,22 @@
+ 	ret = radio->ops->start(hw);
+ 	printf("lx: the radio is started: %d\n", ret);
+ 	if (ret == 0) {
+-		radio->started = true;
+ 		ret = radio->ops->add_interface(hw, vif);
+ 		printf("lx: an interface in station mode is added to it: %d (Ethernet frames %s the firmware, %s it)\n", ret,
+ 		    vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED ? "to" : "NOT to", vif->offload_flags &
+ 		    IEEE80211_OFFLOAD_DECAP_ENABLED ? "from" : "NOT from");
+ 		if (ret == 0) {
++			radio->started = true;
+ 			radio->vif = vif;
++		} else {
++			radio->ops->stop(hw, false);
+ 		}
+ 	}
+ 	mutex_unlock(&hw->wiphy->mtx);
++	if (ret != 0) {
++		kfree(radio->vif_memory);
++		radio->vif_memory = NULL;
++	}
+ 	return (-ret);
+ }
+ 
+@@ -1180,6 +1220,72 @@
+ 	return (answer);
+ }
+ 
++#ifdef LX_HAVE_SAE
++static unsigned
++sae_wait(struct lx_radio *radio, uint8_t bytes[1024])
++{
++	uint64_t began = lx_os_nanoseconds(); unsigned n;
++	lx_os_lock();
++	while (!radio->auth_length && lx_os_nanoseconds() - began < 1000000000ull)
++		lx_os_sleep(&radio->auth_length, 20 * 1000000ull);
++	n = radio->auth_length;
++	if (n) memcpy(bytes, radio->auth_frame, n);
++	radio->auth_length = 0; lx_os_unlock(); return n;
++}
++
++static bool
++sae_send(struct lx_radio *radio, unsigned sequence, unsigned status, const uint8_t *bytes, unsigned n)
++{
++	uint8_t *body; struct sk_buff *skb = frame_new(radio, 30 + n, &body);
++	if (!skb) return false;
++	body = management(radio, body, 0xb0);
++	body[0] = 3; body[1] = 0; body[2] = sequence; body[3] = 0; body[4] = status; body[5] = 0;
++	memcpy(body + 6, bytes, n); frame_send(radio, skb); return true;
++}
++
++static int
++sae_authenticate(struct lx_radio *radio, const struct redwood_sta_join *what)
++{
++	struct lx_sae *s = lx_sae_new(radio->vif->addr, radio->target.address, what->ssid, what->ssid_length,
++	    what->passphrase, what->passphrase_length, radio->h2e);
++	if (!s) return ENOMEM;
++	uint8_t bytes[1024], received[1024], token[255]; unsigned token_len = 0;
++	int error = ETIMEDOUT; bool committed = false;
++	lx_os_lock(); radio->auth_length = 0; lx_os_unlock();
++	for (unsigned attempt = 0; attempt < 5; attempt++) {
++		unsigned n = sizeof(bytes);
++		if (lx_sae_commit(s, token, token_len, bytes, &n) || !sae_send(radio, 1, radio->h2e ? 126 : 0, bytes, n)) { error = EIO; break; }
++		n = sae_wait(radio, received);
++		if (n < 4) continue;
++		unsigned sequence = received[0] | received[1] << 8, status = received[2] | received[3] << 8;
++		printf("lx: SAE commit response sequence %u status %u, %u bytes\n", sequence, status, n - 4);
++		if (sequence != 1) continue;
++		if (status == 76 && n >= 6 && received[4] == 19 && !received[5]) {
++			const uint8_t *t = received + 6; unsigned have = n - 6;
++			if (radio->h2e) {
++				if (have < 3 || t[0] != 255 || t[1] < 1 || t[1] > have - 2 || t[2] != 93) { error = EAUTH; break; }
++				have = t[1] - 1; t += 3;
++			}
++			if (!have || have > sizeof(token)) { error = EAUTH; break; }
++			memcpy(token, t, have); token_len = have; continue;
++		}
++		if (status != (radio->h2e ? 126u : 0u) || lx_sae_accept_commit(s, received + 4, n - 4)) { error = EAUTH; break; }
++		committed = true; break;
++	}
++	for (unsigned attempt = 0; committed && attempt < 3; attempt++) {
++		unsigned n = sizeof(bytes);
++		if (lx_sae_confirm(s, bytes, &n) || !sae_send(radio, 2, 0, bytes, n)) { error = EIO; break; }
++		n = sae_wait(radio, received);
++		if (n < 4 || received[0] != 2 || received[1]) continue;
++		error = received[2] || received[3] || lx_sae_accept_confirm(s, received + 4, n - 4, radio->wpa.pmk, radio->pmkid) ? EAUTH : 0;
++		break;
++	}
++	lx_sae_delete(s); explicit_bzero(bytes, sizeof(bytes)); explicit_bzero(token, sizeof(token));
++	lx_tell("lx: SAE group 19 %s authentication: %d\n", radio->h2e ? "H2E" : "H&P", error);
++	return error;
++}
++#endif
++
+ /* The rates among `count` bytes of a rates element that the band has, as bits in the band's own order; and the "basic" ones. */
+ static uint32_t
+ rates_of(const struct ieee80211_supported_band *band, const uint8_t *rates, unsigned count, uint32_t *basic)
+@@ -1293,8 +1399,18 @@
+ 	radio->rsn[1] = 20;
+ 	memcpy(radio->rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x02\x00\x00", 20);
+ 	radio->rsn[7] = (uint8_t)group_cipher;
+-	memcpy(at, radio->rsn, 22);
+-	at += 22;
++	radio->rsn_length = 22;
++	if (radio->sae) {
++		radio->rsn[1] = 42; radio->rsn[19] = 8; radio->rsn[20] = 0xc0;
++		radio->rsn[22] = 1; radio->rsn[23] = 0;
++		memcpy(radio->rsn + 24, radio->pmkid, 16);
++		memcpy(radio->rsn + 40, "\x00\x0f\xac\x06", 4);
++		radio->rsn_length = 44;
++		if (radio->h2e) { memcpy(radio->rsn + 44, "\xf4\x01\x20", 3); radio->rsn_length += 3; }
++	}
++	memcpy(at, radio->rsn, radio->rsn_length);
++	at += radio->rsn_length;
++	radio->wpa.rsn_length = radio->rsn_length;
+ 	if (element(target->elements, target->elements_length, 45) != NULL && band->ht_cap.ht_supported) {
+ 		uint16_t cap = (uint16_t)(band->ht_cap.cap & (radio->width > 20 ? 0xffff : ~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
+ 		    IEEE80211_HT_CAP_SGI_40)));
+@@ -1332,11 +1448,12 @@
+  * *group_cipher is then what it ciphers frames to everybody with; else what stands in the way.
+  */
+ static const char *
+-protection(const struct lx_target *target, unsigned *group_cipher)
++protection(const struct lx_target *target, unsigned *group_cipher, bool *sae, bool *h2e, int requested)
+ {
+ 	const uint8_t *rsn = element(target->elements, target->elements_length, 48), *at, *end;
+-	bool ccmp = false, passphrase = false;
++	bool ccmp = false, passphrase = false, offers_sae = false;
+ 	unsigned count;
++	*sae = *h2e = false;
+ 
+ 	if (rsn == NULL) {
+ 		return (target->capability & 0x10 ? "it is protected by something older than WPA2" : "it is not protected at all: an "
+@@ -1344,12 +1461,13 @@
+ 	}
+ 	at = rsn + 2;
+ 	end = at + rsn[1];
+-	if (end - at < 8 || at[2] != 0x00 || at[3] != 0x0f || at[4] != 0xac) {
++	if (end - at < 8 || at[0] != 1 || at[1] || at[2] != 0x00 || at[3] != 0x0f || at[4] != 0xac) {
+ 		return ("its RSN element is not one this reads");
+ 	}
+ 	*group_cipher = at[5];
+ 	count = at[6] | at[7] << 8;
+ 	at += 8;
++	if (!count || count > (unsigned)(end - at) / 4) return "invalid pairwise cipher list";
+ 	for (; count != 0 && end - at >= 4; count--, at += 4) {
+ 		ccmp |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 4;
+ 	}
+@@ -1358,15 +1476,38 @@
+ 	}
+ 	count = at[0] | at[1] << 8;
+ 	at += 2;
++	if (!count || count > (unsigned)(end - at) / 4) return "invalid AKM list";
+ 	for (; count != 0 && end - at >= 4; count--, at += 4) {
+ 		passphrase |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 2;
+-	}
+-	if (*group_cipher != 4) {
+-		return ("it ciphers frames to everybody with something other than CCMP (TKIP, for old stations), which is not done here");
++		offers_sae |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 8;
++	}
++	if (*group_cipher != LX_WPA_GROUP_CCMP && *group_cipher != LX_WPA_GROUP_TKIP) {
++		return ("it does not use CCMP or TKIP for group traffic");
+ 	}
+ 	if (!ccmp) {
+ 		return ("it does not offer CCMP");
+ 	}
++	if (offers_sae && requested == REDWOOD_STA_WPA3_SAE) {
++#ifdef LX_HAVE_SAE
++		if (*group_cipher != LX_WPA_GROUP_CCMP) return "SAE requires CCMP group traffic here";
++		if (end - at < 2 || !(at[0] & 0x80)) return "SAE requires management frame protection";
++		at += 2;
++		if (end - at == 1) return "truncated PMKID count";
++		if (end - at >= 2) {
++			count = at[0] | at[1] << 8; at += 2;
++			if (count > (unsigned)(end - at) / 16) return "invalid PMKID list";
++			at += 16 * count;
++			if (end - at && (end - at != 4 || memcmp(at, "\x00\x0f\xac\x06", 4))) return "unsupported group management cipher";
++		}
++		const uint8_t *rsnx = element(target->elements, target->elements_length, 244);
++		*sae = true; *h2e = rsnx && rsnx[1] >= 1 && (rsnx[2] & 0x20);
++		return NULL;
++#else
++		if (!passphrase) return "SAE support is not built";
++#endif
++	}
++	if (requested == REDWOOD_STA_WPA3_SAE) return "the requested SAE AKM is not offered";
++	if (end - at >= 2 && (at[0] & 0x40)) return "WPA2 with required PMF is not supported";
+ 	if (!passphrase) {
+ 		return ("it does not take a passphrase's key of the WPA2 kind (WPA3 only, or an enterprise network)");
+ 	}
+@@ -1376,24 +1517,31 @@
+ 	return (NULL);
+ }
+ 
+-/* A key for the driver to give the firmware: CCMP, for frames between us and the access point or for the group's. */
++/* Pairwise traffic uses CCMP. Group traffic uses the cipher negotiated in the RSN element. */
+ static struct ieee80211_key_conf *
+-key_set(struct lx_radio *radio, const uint8_t *key, unsigned index, bool pairwise, int *error)
+-{
+-	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + 16, GFP_KERNEL);
++key_set(struct lx_radio *radio, bool pairwise, int *error)
++{
++	const struct lx_wpa *wpa = &radio->wpa;
++	bool tkip = !pairwise && wpa->group_cipher == LX_WPA_GROUP_TKIP;
++	size_t key_length = pairwise ? sizeof(wpa->pairwise) : wpa->group_length;
++	if (key_length != (tkip ? 32 : 16)) {
++		*error = -EINVAL;
++		return NULL;
++	}
++	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + key_length, GFP_KERNEL);
+ 
+ 	if (conf == NULL) {
+ 		*error = -ENOMEM;
+ 		return (NULL);
+ 	}
+-	conf->cipher = WLAN_CIPHER_SUITE_CCMP;
+-	conf->keyidx = (uint8_t)index;
+-	conf->keylen = 16;
++	conf->cipher = tkip ? WLAN_CIPHER_SUITE_TKIP : WLAN_CIPHER_SUITE_CCMP;
++	conf->keyidx = pairwise ? 0 : (uint8_t)wpa->group_index;
++	conf->keylen = (uint8_t)key_length;
+ 	conf->iv_len = 8;
+-	conf->icv_len = 8;
++	conf->icv_len = tkip ? 4 : 8;
+ 	conf->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0;
+ 	conf->link_id = -1;
+-	memcpy(conf->key, key, 16);
++	memcpy(conf->key, pairwise ? wpa->pairwise : wpa->group, key_length);
+ 	mutex_lock(&radio->wiphy->mtx);
+ 	*error = radio->ops->set_key(&radio->hw, SET_KEY, radio->vif, pairwise ? radio->sta : NULL, conf);
+ 	mutex_unlock(&radio->wiphy->mtx);
+@@ -1407,7 +1555,7 @@
+ 		mutex_lock(&radio->wiphy->mtx);
+ 		radio->ops->set_key(&radio->hw, DISABLE_KEY, radio->vif, pairwise ? radio->sta : NULL, *conf);
+ 		mutex_unlock(&radio->wiphy->mtx);
+-		explicit_bzero((*conf)->key, 16);
++		explicit_bzero((*conf)->key, (*conf)->keylen);
+ 		kfree(*conf);
+ 		*conf = NULL;
+ 	}
+@@ -1418,13 +1566,20 @@
+ group_rekey(struct work_struct *work)
+ {
+ 	struct lx_radio *radio = __containerof(work, struct lx_radio, group_work);
+-	struct ieee80211_key_conf *old = radio->group_key;
+ 	int error = 0;
+ 
++	if (radio->group_key && radio->group_key->keyidx == radio->wpa.group_index &&
++	    radio->group_key->keylen == radio->wpa.group_length &&
++	    !memcmp(radio->group_key->key, radio->wpa.group, radio->wpa.group_length)) return;
+ 	radio->rekeys++;
+-	radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &error);
++	key_drop(radio, &radio->group_key, false);
++	radio->group_key = key_set(radio, false, &error);
+ 	lx_tell("lx: the group's new key (number %u) is given to the driver: %d\n", radio->wpa.group_index, error);
+-	key_drop(radio, &old, false);
++	if (error) {
++		radio->joined = false;
++		lx_os_net_link(0);
++		lx_os_station_lost(EIO);
++	}
+ }
+ 
+ /* One step of the station's state as the driver is told of it (mac80211: drv_sta_state()). */
+@@ -1478,6 +1633,7 @@
+ 	key_drop(radio, &radio->group_key, false);
+ 	key_drop(radio, &radio->pairwise_key, true);
+ 	explicit_bzero(&radio->wpa, sizeof(radio->wpa));
++	explicit_bzero(radio->pmkid, sizeof(radio->pmkid));
+ 	for (; radio->sta != NULL && state > IEEE80211_STA_NOTEXIST; state--) {
+ 		station_state(radio, state, state - 1);
+ 	}
+@@ -1502,6 +1658,7 @@
+ 	kfree(radio->sta_memory);
+ 	radio->sta_memory = radio->sta = NULL;
+ 	radio->reached = IEEE80211_STA_NOTEXIST;
++	radio->sae = radio->h2e = false;
+ }
+ 
+ /*
+@@ -1586,7 +1743,8 @@
+ 	if (name_length == 0 || name_length > sizeof(radio->want)) {
+ 		return (EINVAL);
+ 	}
+-	if (what->security != REDWOOD_STA_WPA2_PSK) {
++	if (what->security == REDWOOD_STA_WPA3_SAE && !lx_os_option("wifi_sae")) return ENOTSUP;
++	if (what->security != REDWOOD_STA_WPA2_PSK && what->security != REDWOOD_STA_WPA3_SAE) {
+ 		lx_tell("lx: a network without WPA2 and a passphrase is asked for: that is not built\n");
+ 		return (ENOTSUP);
+ 	}
+@@ -1636,13 +1794,15 @@
+ 		/* (a beacon can be heard on the channel next to its own: where it says it is counts) */
+ 		channel = linuxkpi_ieee80211_get_channel(hw->wiphy, linuxkpi_ieee80211_channel_to_frequency(e[2], channel->band));
+ 	}
+-	obstacle = protection(target, &group_cipher);
++	obstacle = protection(target, &group_cipher, &radio->sae, &radio->h2e, what->security);
++	if (!obstacle && what->security == REDWOOD_STA_WPA3_SAE && !radio->sae) obstacle = "the requested SAE AKM is not offered";
++	if (!obstacle && radio->sae && (!what->passphrase_length || what->passphrase_length > 63)) obstacle = "SAE needs the original passphrase";
+ 	lx_tell("lx: the network that is wanted: an access point on channel %u (%u MHz) at %d dBm, capabilities %#x, beacons every "
+ 	    "%u units; HT %s, VHT %s, WMM %s; %s%s\n", channel != NULL ? channel_of(channel->center_freq) : 0, channel != NULL ?
+ 	    channel->center_freq : 0, target->signal, target->capability, target->interval, element(target->elements,
+ 	    target->elements_length, 45) ? "yes" : "no", element(target->elements, target->elements_length, 191) ? "yes" : "no",
+-	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ? "WPA2 with a "
+-	    "passphrase and CCMP: it can be joined" : "IT CANNOT BE JOINED: ", obstacle == NULL ? "" : obstacle);
++	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ?
++	    (radio->sae ? "WPA3 SAE, CCMP and PMF" : "WPA2 PSK and CCMP") : "IT CANNOT BE JOINED: ", obstacle == NULL ? "" : obstacle);
+ 	if (obstacle != NULL || channel == NULL || (channel->flags & IEEE80211_CHAN_DISABLED)) {
+ 		return (ENOTSUP);
+ 	}
+@@ -1650,9 +1810,14 @@
+ 	/* the key of the name and the passphrase, and what the handshake needs besides */
+ 	began = lx_os_nanoseconds();
+ 	bzero(&radio->wpa, sizeof(radio->wpa));
+-	if (what->passphrase_length != 0) {
++	radio->wpa.sae = radio->sae;
++	radio->wpa.group_cipher = group_cipher;
++	if (group_cipher == LX_WPA_GROUP_TKIP) {
++		lx_tell("lx: WPA2 negotiated CCMP for unicast and TKIP for group traffic\n");
++	}
++	if (!radio->sae && what->passphrase_length != 0) {
+ 		lx_wpa_pmk(what->passphrase, what->passphrase_length, name, name_length, radio->wpa.pmk);
+-	} else {
++	} else if (!radio->sae) {
+ 		memcpy(radio->wpa.pmk, what->pmk, sizeof(radio->wpa.pmk));
+ 	}
+ 	memcpy(radio->wpa.own, vif->addr, ETH_ALEN);
+@@ -1704,6 +1869,7 @@
+ 	memcpy(radio->sta->deflink.addr, target->address, ETH_ALEN);
+ 	radio->sta->deflink.sta = radio->sta;
+ 	radio->sta->link[0] = &radio->sta->deflink;
++	radio->sta->mfp = radio->sae;
+ 	station_abilities(radio, target->elements, target->elements_length);
+ 	ret = station_state(radio, IEEE80211_STA_NOTEXIST, IEEE80211_STA_NONE);
+ 	printf("lx: the access point is made known to the driver: %d\n", ret);
+@@ -1716,6 +1882,13 @@
+ 	radio->reached = IEEE80211_STA_NONE;
+ 
+ 	/* authentication, of the kind that asks nothing ("open system": the passphrase is proved in the handshake) */
++#ifdef LX_HAVE_SAE
++	if (radio->sae) {
++		error = sae_authenticate(radio, what);
++		if (error) goto out;
++		answer = ANSWER_AUTHENTICATED;
++	} else
++#endif
+ 	for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {
+ 		radio->answer = ANSWER_NONE;
+ 		if ((skb = frame_new(radio, 30, &frame)) == NULL) {
+@@ -1807,9 +1980,9 @@
+ 		goto out;
+ 	}
+ 	lx_pause_ms(30);			/* (for message 4 to have left unciphered, before there is a key to cipher with) */
+-	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 0, true, &ret);
++	radio->pairwise_key = key_set(radio, true, &ret);
+ 	if (ret == 0) {
+-		radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &ret);
++		radio->group_key = key_set(radio, false, &ret);
+ 	}
+ 	lx_tell("lx: THE KEYS ARE GIVEN TO THE DRIVER, %llu ms after the association: ours with the access point, and the group's "
+ 	    "(number %u, %u bytes): %d\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->wpa.group_index,
+@@ -2095,3 +2268,7 @@
+ {
+ 	lx_os_station(NULL);
+ }
++
++#include "lmi-native-mac-radio.inc"
++
++#include "lmi-native-mac-registered-radio.inc"
+diff --git a/wifi/lx/src/lx_base.c b/wifi/lx/src/lx_base.c
+--- a/wifi/lx/src/lx_base.c
++++ b/wifi/lx/src/lx_base.c
+@@ -698,6 +698,22 @@
+ 	return (linux_cancel_work_sync(&dwork->work) || waited);
+ }
+ 
++bool
++linux_flush_work(struct work_struct *work)
++{
++	if (work->work_queue == NULL) return false;
++	struct lx_workqueue *queue = __containerof(work->work_queue, struct lx_workqueue, shown);
++	bool waited = false;
++	lx_os_lock();
++	while (queue->thread != lx_os_thread_self() &&
++	    (queue->running == work || atomic_read(&work->state) != WORK_IDLE)) {
++		lx_os_sleep(&queue->running, SLICE_NS);
++		waited = true;
++	}
++	lx_os_unlock();
++	return waited;
++}
++
+ void
+ linux_work_fn(void *context, int pending)
+ {
+diff --git a/wifi/lx/src/lx_wpa.c b/wifi/lx/src/lx_wpa.c
+--- a/wifi/lx/src/lx_wpa.c
++++ b/wifi/lx/src/lx_wpa.c
+@@ -13,11 +13,15 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #else
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <string.h>
+ #endif
+ 
+ #include "lx_wpa.h"
++#ifdef LX_HAVE_SAE
++#include "sae.h"
++#endif
+ 
+ /* ---- SHA-1 ------------------------------------------------------------------------------------ */
+ 
+@@ -352,9 +356,18 @@
+ #define INFO_SECURE	0x0200
+ #define INFO_ENCRYPTED	0x1000
+ 
+-static void
++static int
+ mic_of(const struct lx_wpa *wpa, const uint8_t *message, unsigned length, uint8_t mic[16])
+ {
++#ifdef LX_HAVE_SAE
++	if (wpa->sae) {
++		uint8_t copy[MESSAGE_MOST];
++		if (length < AT_MIC + 16 || length > sizeof(copy)) return -1;
++		memcpy(copy, message, length); memset(copy + AT_MIC, 0, 16);
++		int error = lx_sae_cmac(wpa->kck, copy, length, mic);
++		memset(copy, 0, sizeof(copy)); return error;
++	}
++#endif
+ 	const uint8_t zeros[16] = { 0 };
+ 	const uint8_t *pieces[3] = { message, zeros, message + AT_MIC + 16 };
+ 	const unsigned lengths[3] = { AT_MIC, 16, length - AT_MIC - 16 };
+@@ -362,10 +375,11 @@
+ 
+ 	hmac_sha1(wpa->kck, 16, pieces, lengths, 3, digest);
+ 	memcpy(mic, digest, 16);
++	return 0;
+ }
+ 
+ /* The keys of the handshake and the pairwise key, from the PMK, both addresses and both nonces. */
+-static void
++static int
+ derive(struct lx_wpa *wpa)
+ {
+ 	uint8_t data[76], keys[48];
+@@ -375,16 +389,22 @@
+ 	memcpy(data + 6, own_first ? wpa->peer : wpa->own, 6);
+ 	memcpy(data + 12, own_nonce_first ? wpa->own_nonce : wpa->peer_nonce, 32);
+ 	memcpy(data + 44, own_nonce_first ? wpa->peer_nonce : wpa->own_nonce, 32);
++#ifdef LX_HAVE_SAE
++	if (wpa->sae) {
++		if (lx_sae_prf(wpa->pmk, data, sizeof(data), keys)) return -1;
++	} else
++#endif
+ 	prf(wpa->pmk, 32, "Pairwise key expansion", data, sizeof(data), keys, sizeof(keys));
+ 	memcpy(wpa->kck, keys, 16);
+ 	memcpy(wpa->kek, keys + 16, 16);
+ 	memcpy(wpa->pairwise, keys + 32, 16);
+ 	memset(keys, 0, sizeof(keys));
+ 	wpa->have_keys = 1;
++	return 0;
+ }
+ 
+ /* Our message in answer to `message`: the same counter, our bits, our nonce and key data if any, signed. */
+-static void
++static int
+ answer(const struct lx_wpa *wpa, const uint8_t *message, unsigned info, const uint8_t *nonce, const uint8_t *data,
+     unsigned data_length, uint8_t *reply, unsigned *reply_length)
+ {
+@@ -407,30 +427,56 @@
+ 	if (data_length != 0) {
+ 		memcpy(reply + AT_DATA, data, data_length);
+ 	}
+-	mic_of(wpa, reply, length, reply + AT_MIC);
++	if (mic_of(wpa, reply, length, reply + AT_MIC)) return -1;
+ 	*reply_length = length;
++	return 0;
+ }
+ 
+ /* The group key among what message 3 (or a group message) carries: an element 0xdd of the suite 00-0f-ac, kind 1. */
+ static int
+ group_key(struct lx_wpa *wpa, const uint8_t *data, unsigned length, const uint8_t *counter)
+ {
+-	for (unsigned at = 0; at + 2 <= length && at + 2 + data[at + 1] <= length; at += 2 + data[at + 1]) {
++	bool found = false;
++	for (unsigned at = 0; at < length; at += 2 + data[at + 1]) {
+ 		const uint8_t *e = data + at;
+ 
+-		if (e[0] == 0xdd && e[1] == 0) {
++		if (e[0] == 0xdd && (at + 1 == length || e[1] == 0)) {
+ 			break;				/* (padding from here on) */
+ 		}
+-		if (e[0] == 0xdd && e[1] >= 6 + 5 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 1 &&
+-		    e[1] - 6u <= sizeof(wpa->group)) {
++		if (length - at < 2 || e[1] > length - at - 2) return -1;
++		if (e[0] == 0xdd && e[1] >= 4 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 1) {
++			uint8_t gtk[sizeof(wpa->group)];
++			unsigned key_length;
++			switch (wpa->group_cipher) {
++			case LX_WPA_GROUP_CCMP: key_length = 16; break;
++			case LX_WPA_GROUP_TKIP: key_length = 32; break;
++			default: return -1;
++			}
++			if (e[1] != 6 + key_length) return -1;
++			memcpy(gtk, e + 8, key_length);
++			if (wpa->group_cipher == LX_WPA_GROUP_TKIP) {
++				/* The access point's transmit MIC key is the station's receive MIC key. */
++				memcpy(gtk + 16, e + 32, 8);
++				memcpy(gtk + 24, e + 24, 8);
++			}
++			if (wpa->group_length != key_length || wpa->group_index != (e[6] & 3) || memcmp(wpa->group, gtk, key_length))
++				memcpy(wpa->group_counter, counter, 8);
+ 			wpa->group_index = e[6] & 3;
+-			wpa->group_length = e[1] - 6u;
+-			memcpy(wpa->group, e + 8, wpa->group_length);
+-			memcpy(wpa->group_counter, counter, 8);
+-			return (0);
+-		}
+-	}
+-	return (-1);
++			wpa->group_length = key_length;
++			memcpy(wpa->group, gtk, key_length);
++			memset(gtk, 0, sizeof(gtk));
++			found = true;
++		}
++		if (e[0] == 0xdd && e[1] >= 4 && e[2] == 0 && e[3] == 0x0f && e[4] == 0xac && e[5] == 9) {
++			if (e[1] != 28 || e[7] || (e[6] != 4 && e[6] != 5)) return -1;
++			if (!wpa->igtk_valid || wpa->igtk_index != e[6] || memcmp(wpa->igtk, e + 14, 16))
++				memcpy(wpa->igtk_counter, e + 8, 6);
++			wpa->igtk_index = e[6];
++			memcpy(wpa->igtk, e + 14, 16);
++			wpa->igtk_valid = 1; found = true;
++		}
++	}
++	return found ? 0 : -1;
+ }
+ 
+ int
+@@ -459,7 +505,11 @@
+ 		*why = "it is not an RSN key message (WPA of the first kind?)";
+ 		return (LX_WPA_BAD);
+ 	}
+-	if ((info & INFO_VERSION) != 2) {
++	unsigned version = wpa->sae ? 0 : 2;
++#ifndef LX_HAVE_SAE
++	if (wpa->sae) { *why = "SAE support is not built"; return LX_WPA_BAD; }
++#endif
++	if ((info & INFO_VERSION) != version) {
+ 		*why = "its key descriptor is not version 2 (the network wants another kind of key management)";
+ 		return (LX_WPA_BAD);
+ 	}
+@@ -470,9 +520,10 @@
+ 
+ 	/* message 1: the access point's nonce, unsigned */
+ 	if ((info & (INFO_PAIRWISE | INFO_ACK | INFO_MIC)) == (INFO_PAIRWISE | INFO_ACK)) {
++		if (wpa->replay_known) { *why = "a new authentication is needed before replacing pairwise keys"; return LX_WPA_BAD; }
+ 		memcpy(wpa->peer_nonce, message + AT_NONCE, 32);
+-		derive(wpa);
+-		answer(wpa, message, 2 | INFO_PAIRWISE | INFO_MIC, wpa->own_nonce, wpa->rsn, wpa->rsn_length, reply, reply_length);
++		if (derive(wpa) || answer(wpa, message, version | INFO_PAIRWISE | INFO_MIC, wpa->own_nonce, wpa->rsn,
++		    wpa->rsn_length, reply, reply_length)) { *why = "key derivation or MIC failed"; return LX_WPA_BAD; }
+ 		return (LX_WPA_ANSWER);
+ 	}
+ 
+@@ -484,7 +535,7 @@
+ 		*why = "it is signed, and there has been no message 1 to make the keys from";
+ 		return (LX_WPA_BAD);
+ 	}
+-	mic_of(wpa, message, length, mic);
++	if (mic_of(wpa, message, length, mic)) { *why = "MIC calculation failed"; return LX_WPA_BAD; }
+ 	for (unsigned i = 0; i < 16; i++) {
+ 		difference |= mic[i] ^ message[AT_MIC + i];
+ 	}
+@@ -504,20 +555,55 @@
+ 		*why = "its key data does not unwrap";
+ 		return (LX_WPA_BAD);
+ 	}
+-	if (group_key(wpa, data, data_length - 8, message + AT_RSC) != 0) {
++	struct lx_wpa next = *wpa;
++	if (group_key(&next, data, data_length - 8, message + AT_RSC) != 0 ||
++	    ((info & INFO_PAIRWISE) && !next.group_length)) {
+ 		memset(data, 0, sizeof(data));
+ 		*why = "there is no group key in it";
+ 		return (LX_WPA_BAD);
+ 	}
++	if (wpa->sae && !next.igtk_valid) { memset(data, 0, sizeof(data)); *why = "PMF requires an IGTK"; return LX_WPA_BAD; }
+ 	memset(data, 0, sizeof(data));
+-	memcpy(wpa->replay, message + AT_REPLAY, 8);
+-	wpa->replay_known = 1;
++	memcpy(next.replay, message + AT_REPLAY, 8);
++	next.replay_known = 1;
+ 
+ 	/* message 3 of the four, or message 1 of a new group key */
+ 	if (info & INFO_PAIRWISE) {
+-		answer(wpa, message, 2 | INFO_PAIRWISE | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length);
++		if (answer(wpa, message, version | INFO_PAIRWISE | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length)) return LX_WPA_BAD;
++		*wpa = next;
+ 		return (LX_WPA_KEYS);
+ 	}
+-	answer(wpa, message, 2 | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length);
++	if (answer(wpa, message, version | INFO_MIC | INFO_SECURE, NULL, NULL, 0, reply, reply_length)) return LX_WPA_BAD;
++	*wpa = next;
+ 	return (LX_WPA_GROUP);
+ }
++
++/* BIP-CMAC-128 for group robust management frames; unicast CCMP is verified by the driver. */
++int
++lx_wpa_mgmt(struct lx_wpa *wpa, const unsigned char *f, unsigned n, int decrypted)
++{
++	if (!wpa->sae) return 0;
++	if (n < 26) return -1;
++	if (!(f[4] & 1)) return decrypted ? 0 : -1;
++#ifdef LX_HAVE_SAE
++	if (!wpa->igtk_valid || n < 44 || n > MESSAGE_MOST) return -1;
++	const uint8_t *mmie = f + n - 18;
++	if (mmie[0] != 76 || mmie[1] != 16 || mmie[2] != wpa->igtk_index || mmie[3]) return -1;
++	int newer = 0;
++	for (int i = 5; i >= 0 && !newer; i--) {
++		if (mmie[4+i] < wpa->igtk_counter[i]) return -1;
++		if (mmie[4+i] > wpa->igtk_counter[i]) newer = 1;
++	}
++	if (!newer) return -1;
++	uint8_t aad[MESSAGE_MOST], mic[16];
++	aad[0] = f[0]; aad[1] = f[1] & ~0x38;
++	memcpy(aad + 2, f + 4, 18); memcpy(aad + 20, f + 24, n - 24);
++	memset(aad + n - 12, 0, 8);
++	if (lx_sae_cmac(wpa->igtk, aad, n - 4, mic)) return -1;
++	unsigned diff = 0; for (unsigned i = 0; i < 8; i++) diff |= mic[i] ^ f[n-8+i];
++	if (diff) return -1;
++	memcpy(wpa->igtk_counter, mmie + 4, 6); return 0;
++#else
++	return -1;
++#endif
++}
+diff --git a/wifi/lx/src/lx_wpa.h b/wifi/lx/src/lx_wpa.h
+--- a/wifi/lx/src/lx_wpa.h
++++ b/wifi/lx/src/lx_wpa.h
+@@ -13,12 +13,19 @@
+ void lx_wpa_pmk(const unsigned char *passphrase, unsigned passphrase_length, const unsigned char *name, unsigned name_length,
+     unsigned char pmk[32]);
+ 
++enum {
++	LX_WPA_GROUP_TKIP = 2,
++	LX_WPA_GROUP_CCMP = 4,
++};
++
+ struct lx_wpa {
++	int sae;				/* SAE PMK: SHA256 PTK, AKM-defined AES-CMAC MIC and PMF */
+ 	unsigned char pmk[32];
+ 	unsigned char own[6], peer[6];		/* the station's address and the access point's */
+ 	unsigned char own_nonce[32];		/* 32 bytes nobody can guess, fresh for every handshake */
+ 	const unsigned char *rsn;		/* the station's RSN element as its association request had it ... */
+ 	unsigned rsn_length;			/* ... which goes into message 2 */
++	unsigned group_cipher;			/* negotiated RSN group cipher suite type */
+ 	/* from here on: lx_wpa.c's */
+ 	unsigned char peer_nonce[32];
+ 	unsigned char kck[16], kek[16];		/* the keys the handshake's own messages are signed and ciphered with */
+@@ -26,9 +33,11 @@
+ 	int have_keys, replay_known;
+ 	/* what comes out of it */
+ 	unsigned char pairwise[16];		/* the key for frames between the two ("TK", CCMP) */
+-	unsigned char group[32];		/* the key the access point sends to everybody with ("GTK") ... */
++	unsigned char group[32];		/* GTK in driver order, with local TX MIC before RX MIC for TKIP */
+ 	unsigned group_length, group_index;	/* ... its length, and its number (1 to 3) */
+ 	unsigned char group_counter[8];		/* ... and the packet number its frames have got to ("RSC") */
++	unsigned char igtk[16], igtk_counter[6];
++	unsigned igtk_index, igtk_valid;
+ };
+ 
+ /*
+@@ -45,5 +54,6 @@
+ };
+ int lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length, unsigned char *reply,
+     unsigned *reply_length, const char **why);
++int lx_wpa_mgmt(struct lx_wpa *wpa, const unsigned char *frame, unsigned length, int decrypted);
+ 
+ #endif
+diff --git a/xnu/files/bsd/sys/redwood_sta.h b/xnu/files/bsd/sys/redwood_sta.h
+--- a/xnu/files/bsd/sys/redwood_sta.h
++++ b/xnu/files/bsd/sys/redwood_sta.h
+@@ -42,7 +42,7 @@
+ 	uint16_t dwell_ms;                      /* on each channel; 0: the radio's own */
+ };
+ 
+-enum { REDWOOD_STA_OPEN, REDWOOD_STA_WPA2_PSK };
++enum { REDWOOD_STA_OPEN, REDWOOD_STA_WPA2_PSK, REDWOOD_STA_WPA3_SAE };
+ 
+ struct redwood_sta_join {
+ 	uint8_t ssid[32], ssid_length;

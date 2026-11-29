@@ -1,0 +1,892 @@
+diff --git a/xnu/files/bsd/dev/redwood_battery.c b/xnu/files/bsd/dev/redwood_battery.c
+--- a/xnu/files/bsd/dev/redwood_battery.c
++++ b/xnu/files/bsd/dev/redwood_battery.c
+@@ -1,11 +1,13 @@
+ /*
+- * Battery monitor for Xiaomi redwood (POCO X5 Pro).
++ * Battery monitor for Xiaomi redwood (POCO X5 Pro) and lmi (Redmi K30 Pro).
+  *
+  * Redwood selects PM7325B and qcom,battery-charger over PMIC GLINK/ADSP, not
+  * the local PM7250B/QG layout.  The resident UEFI contains the matching
+  * Qualcomm charger drivers.  xnuloader owns that firmware context on core 0,
+  * polls it, and publishes a read-only cache; XNU only consumes that cache.
+  * Charger limits and JEITA protection therefore remain firmware-owned.
++ * Lmi reads the PM8150B Gen4 fuel gauge and SMB5 status through the SPMI
++ * observer. Its gauge configuration and charge control are firmware-owned.
+  */
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+@@ -16,7 +18,10 @@
+ #include <sys/sysctl.h>
+ #include <sys/systm.h>
+ 
++#include "redwood_spmi.h"
++
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern kern_return_t thread_terminate(thread_t thread);
+ 
+ #define LOADER_BATTERY_MAGIC            0x2154544142574452ULL
+ #define LOADER_BATTERY_VERSION          1
+@@ -116,6 +121,7 @@
+  * and passed on to the power source that iOS reads (iokit/Kernel/RedwoodBattery.cpp).
+  */
+ static int battery_full_uah, battery_design_uah, battery_cycles, battery_source_dsp;
++static bool battery_uses_lmi_fg;
+ 
+ SYSCTL_INT(_kern_redwood, OID_AUTO, battery_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &battery_full_uah, 0, "the battery's full charge as the fuel gauge has learnt it, in uAh (0 if unknown)");
+@@ -128,18 +134,22 @@
+ 
+ extern void RedwoodBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/RedwoodBattery.cpp */
+ 
+-void
+-redwood_battery_report(const struct redwood_battery_state *b)
++static void
++battery_publish(const struct redwood_battery_state *b, bool from_dsp)
+ {
+ 	int percent = (b->percent_hundredths + 50) / 100;
+ 
+ 	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+ 	battery_voltage_mv = b->voltage_uv / 1000;
+ 	battery_current_ma = b->current_ua / 1000;
+-	battery_temperature_c = (b->temperature_hundredths + 50) / 100;
++	battery_temperature_c = (b->temperature_hundredths + (b->temperature_hundredths < 0 ? -50 : 50)) / 100;
+ 	battery_present = b->present != 0;
+-	battery_charger_present = b->external != 0;
+-	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
++	if (b->external >= 0) {
++		battery_charger_present = b->external != 0;
++	}
++	if (b->status != 0 || from_dsp) {
++		battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
++	}
+ 	battery_soc_estimated = 0;
+ 	battery_charger_action = b->status;
+ 	if (b->full_uah > 0) {
+@@ -151,9 +161,191 @@
+ 	if (b->cycles > 0) {
+ 		battery_cycles = b->cycles;
+ 	}
+-	battery_source_dsp = 1;
++	battery_source_dsp = from_dsp;
+ 	battery_updates++;
+ 	RedwoodBatteryReport(b, sizeof(*b));
++}
++
++void
++redwood_battery_report(const struct redwood_battery_state *b)
++{
++	if (!battery_uses_lmi_fg) {
++		battery_publish(b, true);
++	}
++}
++
++/* PM8150B SID 2 peripherals in the lmi device tree. Register layout follows
++ * Qualcomm's qpnp-fg-gen4.c, fg-reg.h, fg-util.c and smb5-reg.h.
++ */
++#define LMI_FG_SOC              0x240
++#define LMI_FG_INFO             0x241
++#define LMI_SMB5_CHGR           0x210
++#define LMI_SMB5_USBIN          0x213
++#define LMI_SMB5_DCIN           0x214
++
++#define FG_SUBTYPE_REG          0x05
++#define FG_SOC_SUBTYPE          0x10
++#define FG_INFO_SUBTYPE         0x11
++#define FG_MONOTONIC_SOC        0x09    /* followed by the copy of the same byte */
++#define FG_SOC_EN_CTL           0x46
++#define FG_ALGORITHM_ENABLED    0x80
++#define FG_SYS_BATT             0x07
++#define FG_BATT_MISSING         0x07
++#define FG_VBATT_LSB            0xa0    /* LE16 voltage, then LE16 signed current */
++#define FG_VBATT_COPY_LSB       0xa6
++#define FG_SAMPLE_RETRIES       4
++
++#define SMB5_RT_STS             0x10
++#define SMB5_PLUGIN             0x10
++#define SMB5_CHARGE_STATE       0x06
++#define SMB5_CHARGE_STATE_MASK  0x07
++#define SMB5_TRICKLE_CHARGE     1
++#define SMB5_TAPER_CHARGE       4
++#define SMB5_TERMINATE_CHARGE   5
++
++enum {
++	BATTERY_STATUS_CHARGING = 1,
++	BATTERY_STATUS_DISCHARGING = 2,
++	BATTERY_STATUS_NOT_CHARGING = 3,
++	BATTERY_STATUS_FULL = 4,
++};
++
++struct lmi_battery {
++	struct redwood_spmi arb;
++	int soc, info, chgr, usb, dc;
++};
++
++static bool
++lmi_battery_read(const struct lmi_battery *fg, int channel, uint8_t reg, uint8_t *bytes, uint32_t count)
++{
++	return channel >= 0 && redwood_spmi_read(&fg->arb, (unsigned)channel, reg, bytes, count, NULL) == NULL;
++}
++
++static bool
++lmi_battery_open(struct lmi_battery *fg)
++{
++	uint8_t soc_type, info_type;
++
++	if (!redwood_spmi_map(&fg->arb)) {
++		printf("battery: lmi PMIC arbiter unavailable or unsupported (version %#x)\n", fg->arb.version);
++		return false;
++	}
++	fg->soc = redwood_spmi_find_channel(&fg->arb, LMI_FG_SOC, NULL);
++	fg->info = redwood_spmi_find_channel(&fg->arb, LMI_FG_INFO, NULL);
++	if (!lmi_battery_read(fg, fg->soc, FG_SUBTYPE_REG, &soc_type, 1) || soc_type != FG_SOC_SUBTYPE ||
++	    !lmi_battery_read(fg, fg->info, FG_SUBTYPE_REG, &info_type, 1) || info_type != FG_INFO_SUBTYPE) {
++		printf("battery: lmi PM8150B Gen4 gauge unavailable (SOC channel %d, info channel %d)\n", fg->soc, fg->info);
++		return false;
++	}
++	fg->chgr = redwood_spmi_find_channel(&fg->arb, LMI_SMB5_CHGR, NULL);
++	fg->usb = redwood_spmi_find_channel(&fg->arb, LMI_SMB5_USBIN, NULL);
++	fg->dc = redwood_spmi_find_channel(&fg->arb, LMI_SMB5_DCIN, NULL);
++	printf("battery: lmi PM8150B Gen4 gauge on channels %d and %d, polling every 5 seconds\n", fg->soc, fg->info);
++	return true;
++}
++
++static int
++lmi_battery_input(const struct lmi_battery *fg, int channel)
++{
++	uint8_t status;
++
++	if (!lmi_battery_read(fg, channel, SMB5_RT_STS, &status, 1)) {
++		return -1;
++	}
++	return (status & SMB5_PLUGIN) != 0;
++}
++
++static void
++lmi_battery_charger(const struct lmi_battery *fg, struct redwood_battery_state *b)
++{
++	int usb = lmi_battery_input(fg, fg->usb), dc = lmi_battery_input(fg, fg->dc);
++	uint8_t mode;
++
++	if (usb == 1 || dc == 1) {
++		b->external = 1;
++		if (lmi_battery_read(fg, fg->chgr, SMB5_CHARGE_STATE, &mode, 1)) {
++			mode &= SMB5_CHARGE_STATE_MASK;
++			if (mode >= SMB5_TRICKLE_CHARGE && mode <= SMB5_TAPER_CHARGE) {
++				b->status = BATTERY_STATUS_CHARGING;
++			} else if (mode == SMB5_TERMINATE_CHARGE && b->percent_hundredths >= 9950) {
++				b->status = BATTERY_STATUS_FULL;
++			} else {
++				b->status = BATTERY_STATUS_NOT_CHARGING;
++			}
++		}
++	} else if (usb == 0 && dc == 0) {
++		b->external = 0;
++		b->status = BATTERY_STATUS_DISCHARGING;
++	}
++}
++
++static bool
++lmi_battery_sample(const struct lmi_battery *fg, struct redwood_battery_state *b)
++{
++	uint8_t enabled, present, soc[2], sample[4], copy[4];
++
++	if (!lmi_battery_read(fg, fg->soc, FG_SOC_EN_CTL, &enabled, 1) || !(enabled & FG_ALGORITHM_ENABLED) ||
++	    !lmi_battery_read(fg, fg->info, FG_SYS_BATT, &present, 1) || (present & FG_BATT_MISSING)) {
++		return false;
++	}
++	for (unsigned retry = 0; retry < FG_SAMPLE_RETRIES; retry++) {
++		if (!lmi_battery_read(fg, fg->soc, FG_MONOTONIC_SOC, soc, sizeof(soc)) ||
++		    !lmi_battery_read(fg, fg->info, FG_VBATT_LSB, sample, sizeof(sample)) ||
++		    !lmi_battery_read(fg, fg->info, FG_VBATT_COPY_LSB, copy, sizeof(copy))) {
++			return false;
++		}
++		if (soc[0] != soc[1] || memcmp(sample, copy, sizeof(sample)) != 0) {
++			continue;
++		}
++		uint16_t voltage = (uint16_t)(sample[0] | (sample[1] << 8));
++		int16_t current = (int16_t)(sample[2] | (sample[3] << 8));
++		int voltage_uv = (int)((uint64_t)voltage * 122070 / 1000);
++
++		if (voltage_uv < 2500000 || voltage_uv > 5000000) {
++			return false;
++		}
++		*b = (struct redwood_battery_state) {
++			.size = sizeof(*b),
++			.percent_hundredths = (soc[0] * 10000 + 127) / 255,
++			.voltage_uv = voltage_uv,
++			.current_ua = (int)(-(int64_t)current * 488281 / 1000),  /* iOS uses positive while charging */
++			.temperature_hundredths = -27300,
++			.present = 1,
++			.external = -1,
++		};
++		lmi_battery_charger(fg, b);
++		return true;
++	}
++	return false;
++}
++
++static void
++lmi_battery_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	struct lmi_battery fg;
++	struct redwood_battery_state sample;
++
++	if (!lmi_battery_open(&fg)) {
++		thread_terminate(current_thread());
++		return;
++	}
++	for (unsigned tick = 0;; tick++) {
++		if (lmi_battery_sample(&fg, &sample)) {
++			if (battery_updates == 0 || tick % 12 == 0) {
++				printf("battery: lmi PM8150B SOC=%d%%, %d mV, %d mA, external=%d, status=%d\n",
++				    (sample.percent_hundredths + 50) / 100, sample.voltage_uv / 1000,
++				    sample.current_ua / 1000, sample.external, sample.status);
++			}
++			battery_publish(&sample, false);
++		} else {
++			battery_failures++;
++			if (tick % 12 == 0) {
++				printf("battery: lmi PM8150B has no usable sample (%llu reads, %llu failed)\n",
++				    battery_updates, battery_failures);
++			}
++		}
++		delay_for_interval(5000, NSEC_PER_MSEC);
++	}
+ }
+ 
+ static void
+@@ -175,12 +367,24 @@
+ void
+ redwood_battery_init(void)
+ {
+-	uint32_t enabled = 0;
++	uint32_t lmi_touch = 0, enabled;
+ 	uint64_t shared_pa = 0;
+ 	vm_offset_t page;
+ 	thread_t thread;
+ 
+-	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
++	PE_parse_boot_argn("lmi_touch", &lmi_touch, sizeof(lmi_touch));
++	battery_uses_lmi_fg = lmi_touch != 0;
++	enabled = battery_uses_lmi_fg;
++	PE_parse_boot_argn("battery", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	if (battery_uses_lmi_fg) {
++		if (kernel_thread_start(lmi_battery_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++		return;
++	}
+ 	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
+ 		printf("battery: xnuloader did not provide battery_shared_pa\n");
+ 		return;
+diff --git a/xnu/files/bsd/dev/redwood_buttons.c b/xnu/files/bsd/dev/redwood_buttons.c
+--- a/xnu/files/bsd/dev/redwood_buttons.c
++++ b/xnu/files/bsd/dev/redwood_buttons.c
+@@ -1,13 +1,14 @@
+ /*
+- * The buttons of the POCO X5 Pro (redwood) -- power, volume up, volume down -- as a source of
+- * button records for /dev/redwood-touch (sys/redwood_input.h). Only with boot-arg buttons=1:
+- * every address below belongs to this phone.
++ * Power and volume buttons on POCO X5 Pro (redwood) and Redmi K30 Pro (lmi), as a source of
++ * button records for /dev/redwood-touch (sys/redwood_input.h). Enabled with the touchscreen
++ * by default, or explicitly with boot-arg buttons=1.
+  *
+  * None of the three is a pin of the SoC. They are inputs of two of the power management chips:
+- *   power        KPDPWR_N of the power-on block ("PON") of the PMK8350
++ *   power        KPDPWR_N of the power-on block ("PON")
+  *   volume down  RESIN_N of the same block
+- *   volume up    GPIO6 of the PM7325, pulled up; the key pulls it low
+- * Both chips sit on the SPMI bus (slaves 0 and 1), and the way to that bus is the SoC's "PMIC
++ *   volume up    GPIO6, pulled up; the key pulls it low
++ * Redwood uses PMK8350 PON and PM7325 GPIO6. Lmi uses PM8150 for both.
++ * The PMICs sit on the SPMI bus, and the way to that bus is the SoC's "PMIC
+  * arbiter": it owns the bus and gives each of the systems on the chip (this one, the modem, the
+  * always-on processor, TrustZone...) a set of registers per PMIC peripheral -- a "channel" -- to
+  * ask for a transfer with. Reads go through the "observer" channels, which every system has for
+@@ -39,8 +40,8 @@
+  *   5  watch them                                       (the default)
+  *
+  * Register layouts: Linux drivers/spmi/spmi-pmic-arb.c (arbiter version 5),
+- * drivers/input/misc/pm8941-pwrkey.c (the "pmk8350" kind), drivers/pinctrl/qcom/pinctrl-spmi-gpio.c,
+- * and the phone's own device tree (qcom,spmi@c440000, pon_hlos@1300, gpio_keys).
++ * drivers/input/misc/pm8941-pwrkey.c, drivers/pinctrl/qcom/pinctrl-spmi-gpio.c, and the board
++ * device trees (qcom,spmi@c440000, pon_hlos@1300 or power-on@800, gpio_keys).
+  */
+ #include <kern/clock.h>
+ #include <kern/locks.h>
+@@ -50,6 +51,8 @@
+ #include <pexpert/pexpert.h>
+ #include <sys/redwood_input.h>
+ #include <sys/systm.h>
++
++#include "redwood_spmi.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern kern_return_t thread_terminate(thread_t thread);
+@@ -121,7 +124,7 @@
+ #define COMMAND_READ            (1u << 27)      /* "extended register read long"; [11:4] register, [2:0] bytes - 1 */
+ #define READ_TIMEOUT_US         2000            /* a read takes some tens of microseconds */
+ 
+-static vm_offset_t arb_core, arb_cnfg, arb_observer;
++static struct redwood_spmi buttons_spmi;
+ 
+ /*
+  * One transfer at a time through the arbiter for this system, whoever asks (the flashlight's
+@@ -149,8 +152,7 @@
+ 	uint16_t        channel;
+ 	bool            found;
+ };
+-static struct peripheral pon = { .name = "the PMK8350's power-on block", .id = 0x013 };          /* registers 0x1300 of slave 0 */
+-static struct peripheral pin = { .name = "GPIO6 of the PM7325", .id = 0x18d };                   /* registers 0x8d00 of slave 1 */
++static struct peripheral pon, pin;
+ 
+ /* How the reads have gone: said once a minute. */
+ static struct {
+@@ -161,16 +163,21 @@
+  * Read `count` (1 to 8) registers of a peripheral, from register `reg` on. Returns NULL, or what
+  * went wrong.
+  */
+-static const char *
+-spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count)
+-{
+-	vm_offset_t channel = arb_observer + 0x10000UL * ARB_SYSTEM + 0x80UL * p->channel;
+-	uint64_t start = mach_absolute_time(), now, interval, taken;
++const char *
++redwood_spmi_read(const struct redwood_spmi *arb, unsigned channel_index, uint8_t reg, uint8_t *bytes,
++    uint32_t count, uint64_t *taken_ns)
++{
++	vm_offset_t channel = arb->observer + 0x10000UL * ARB_SYSTEM + 0x80UL * channel_index;
++	uint64_t start, now, interval;
+ 	uint32_t status, data[2];
+ 	const char *problem = NULL;
+ 
++	if (channel_index >= arb->channels || count == 0 || count > 8 || reg + count > 0x100) {
++		return "invalid observer read";
++	}
+ 	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
+ 	redwood_spmi_lock();
++	start = mach_absolute_time();
+ 	wr(channel + OBSERVER_COMMAND, COMMAND_READ | (uint32_t)reg << 4 | (count - 1));
+ 	do {
+ 		status = rd(channel + OBSERVER_STATUS);
+@@ -193,12 +200,21 @@
+ 			bytes[i] = (uint8_t)(data[i / 4] >> (8 * (i % 4)));
+ 		}
+ 	}
+-	absolutetime_to_nanoseconds(now - start, &taken);
++	if (taken_ns != NULL) {
++		absolutetime_to_nanoseconds(now - start, taken_ns);
++	}
++	return problem;
++}
++
++static const char *
++spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count)
++{
++	const char *problem = redwood_spmi_read(&buttons_spmi, p->channel, reg, bytes, count, &bus.last_ns);
++
+ 	bus.reads++;
+-	bus.total_ns += taken;
+-	bus.last_ns = taken;
+-	if (taken > bus.longest_ns) {
+-		bus.longest_ns = taken;
++	bus.total_ns += bus.last_ns;
++	if (bus.last_ns > bus.longest_ns) {
++		bus.longest_ns = bus.last_ns;
+ 	}
+ 	if (problem != NULL) {
+ 		bus.failed++;
+@@ -210,26 +226,62 @@
+  * Which channel is that peripheral's. Several can be: one per system that may write to it. As
+  * Linux chooses: the first, unless a later one is ours to write through.
+  */
+-static void
+-find_channel(struct peripheral *p, uint32_t channels)
+-{
+-	for (uint32_t n = 0; n < channels; n++) {
+-		uint32_t map = rd(arb_core + ARB_CHANNEL(n)), owner;
+-
+-		if (map == 0 || ((map >> 8) & 0xfff) != p->id) {
++int
++redwood_spmi_find_channel(const struct redwood_spmi *arb, uint16_t id, const char *name)
++{
++	int selected = -1;
++
++	for (uint32_t n = 0; n < arb->channels; n++) {
++		uint32_t map = rd(arb->core + ARB_CHANNEL(n)), owner;
++
++		if (map == 0 || ((map >> 8) & 0xfff) != id) {
+ 			continue;
+ 		}
+-		owner = rd(arb_cnfg + ARB_OWNER(n)) & 7;
+-		printf("buttons: channel %u is %s (%#x); written by system %u%s\n", n, p->name, map, owner,
+-		    (map & ARB_CHANNEL_INTERRUPTS) ? ", which also gets its interrupts" : "");
+-		if (!p->found || owner == ARB_SYSTEM) {
+-			p->found = true;
+-			p->channel = (uint16_t)n;
+-		}
+-	}
+-	if (!p->found) {
++		owner = rd(arb->cnfg + ARB_OWNER(n)) & 7;
++		if (name != NULL) {
++			printf("buttons: channel %u is %s (%#x); written by system %u%s\n", n, name, map, owner,
++			    (map & ARB_CHANNEL_INTERRUPTS) ? ", which also gets its interrupts" : "");
++		}
++		if (selected < 0 || owner == ARB_SYSTEM) {
++			selected = (int)n;
++		}
++	}
++	return selected;
++}
++
++static void
++find_channel(struct peripheral *p)
++{
++	int channel = redwood_spmi_find_channel(&buttons_spmi, p->id, p->name);
++
++	if (channel >= 0) {
++		p->found = true;
++		p->channel = (uint16_t)channel;
++	} else {
+ 		printf("buttons: no channel of the arbiter is %s (slave %u, peripheral %#x)\n", p->name, p->id >> 8, p->id & 0xff);
+ 	}
++}
++
++bool
++redwood_spmi_map(struct redwood_spmi *arb)
++{
++	arb->channels = 0;
++	arb->version = 0;
++	arb->core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
++	arb->cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
++	arb->observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
++	if (arb->core == 0 || arb->cnfg == 0 || arb->observer == 0) {
++		return false;
++	}
++	arb->version = rd(arb->core + ARB_VERSION);
++	if (arb->version < ARB_VERSION_5 || arb->version >= ARB_VERSION_7) {
++		return false;
++	}
++	arb->channels = rd(arb->core + ARB_FEATURES) & 0x7ff;
++	if (arb->channels == 0 || arb->channels > ARB_MAX_CHANNELS) {
++		arb->channels = ARB_MAX_CHANNELS;
++	}
++	return true;
+ }
+ 
+ /* ---- the two peripherals ------------------------------------------------------------------------- */
+@@ -245,18 +297,22 @@
+ #define REG_INT_LATCHED         0x18
+ #define REG_INT_PENDING         0x19
+ 
+-/* the power-on block, of the kind that is split in two ("generation 3"): this is its half for the operating system */
++/* PON_GEN2_PRIMARY and PON_PRIMARY use the same real-time status bits. */
+ #define PON_TYPE                0x01
++#define PON_SUBTYPE_PRIMARY     0x01
++#define PON_SUBTYPE_GEN2_PRIMARY 0x04
+ #define PON_SUBTYPE_HLOS        0x09
+-#define PON_KPDPWR              0x80            /* in the status and in the interrupt registers */
+-#define PON_RESIN               0x40
+-
+-/* a GPIO of the low or medium voltage kind */
++static uint8_t pon_power_mask, pon_resin_mask;
++
+ #define GPIO_TYPE               0x10
++#define GPIO_SUBTYPE_4CH        0x01
++#define GPIO_SUBTYPE_GPIOC_4CH  0x05
++#define GPIO_SUBTYPE_8CH        0x09
++#define GPIO_SUBTYPE_GPIOC_8CH  0x0d
+ #define GPIO_SUBTYPE_LV         0x10
+ #define GPIO_SUBTYPE_MV_VIN3    0x13            /* 0x10 to 0x13: one layout */
+ #define GPIO_LEVEL              0x01            /* in the status */
+-#define GPIO_REG_MODE           0x40            /* [1:0]: 0 input, 1 output, 2 both, 3 analog */
++#define GPIO_REG_MODE           0x40
+ #define GPIO_REG_SUPPLY         0x41
+ #define GPIO_REG_PULL           0x42            /* [2:0]: 0 to 3 up (30, 1.5, 31.5 uA, 1.5 with a boost), 4 down, 5 none */
+ #define GPIO_REG_ENABLE         0x46            /* [7] */
+@@ -336,8 +392,8 @@
+ 	if (power.usable || volume_down.usable) {
+ 		problem = spmi_read(&pon, REG_RT_STATUS, &status, 1);
+ 		if (problem == NULL) {
+-			button_look(&power, status & PON_KPDPWR);
+-			button_look(&volume_down, status & PON_RESIN);
++			button_look(&power, status & pon_power_mask);
++			button_look(&volume_down, status & pon_resin_mask);
+ 		} else if (said < 8) {
+ 			said++;
+ 			printf("buttons: reading %s: %s\n", pon.name, problem);
+@@ -355,28 +411,68 @@
+ }
+ 
+ /* Step 3: is each peripheral what the registers above are those of? */
+-static bool
+-identify(const struct peripheral *p, uint8_t type, uint8_t subtype_from, uint8_t subtype_to)
++static int
++identify(const struct peripheral *p, uint8_t type)
+ {
+ 	const char *problem;
+ 	uint8_t is[2];
+ 
+ 	if (!p->found) {
+-		return false;
++		return -1;
+ 	}
+ 	printf("buttons: next: read the type of %s through channel %u (2 registers, 0x%02x04)\n", p->name, p->channel, p->id & 0xff);
+ 	problem = spmi_read(p, REG_TYPE, is, 2);
+ 	if (problem != NULL) {
+ 		printf("buttons: %s: %s\n", p->name, problem);
+-		return false;
++		return -1;
+ 	}
+ 	printf("buttons: %s says type %#x, subtype %#x (the read took %llu us)\n", p->name, is[0], is[1], bus.last_ns / 1000);
+-	if (is[0] != type || is[1] < subtype_from || is[1] > subtype_to) {
+-		printf("buttons: ... which is not what this driver knows (type %#x, subtype %#x to %#x): left alone\n", type,
+-		    subtype_from, subtype_to);
+-		return false;
+-	}
+-	return true;
++	if (is[0] != type) {
++		printf("buttons: %s: expected type %#x\n", p->name, type);
++		return -1;
++	}
++	return is[1];
++}
++
++/* lmi_touch is supplied by the lmi loader with touchscreen=1. */
++static void
++select_peripherals(bool lmi)
++{
++	if (lmi) {
++		pon = (struct peripheral){ .name = "PM8150 PON", .id = 0x008 };
++		pin = (struct peripheral){ .name = "PM8150 GPIO6", .id = 0x0c5 };
++		pon_power_mask = 0x01;
++		pon_resin_mask = 0x02;
++	} else {
++		pon = (struct peripheral){ .name = "PMK8350 PON HLOS", .id = 0x013 };
++		pin = (struct peripheral){ .name = "PM7325 GPIO6", .id = 0x18d };
++		pon_power_mask = 0x80;
++		pon_resin_mask = 0x40;
++	}
++}
++
++static bool
++pon_subtype_supported(bool lmi, int subtype)
++{
++	return lmi ? subtype == PON_SUBTYPE_GEN2_PRIMARY || subtype == PON_SUBTYPE_PRIMARY : subtype == PON_SUBTYPE_HLOS;
++}
++
++/* The LV/MV mode is in bits 1:0; older GPIOs store it in bits 6:4. */
++static int
++gpio_mode_shift(int subtype)
++{
++	if (subtype >= GPIO_SUBTYPE_LV && subtype <= GPIO_SUBTYPE_MV_VIN3) {
++		return 0;
++	}
++	switch (subtype) {
++	case GPIO_SUBTYPE_4CH:
++	case GPIO_SUBTYPE_GPIOC_4CH:
++	case GPIO_SUBTYPE_8CH:
++	case GPIO_SUBTYPE_GPIOC_8CH:
++		return 4;
++	default:
++		return -1;
++	}
+ }
+ 
+ /* Step 4 for the power-on block: nothing to check but what it says now; its interrupt setup goes to the log. */
+@@ -384,35 +480,42 @@
+ pon_inputs(void)
+ {
+ 	const char *problem;
+-	uint8_t r[8], more[2];
+-
+-	printf("buttons: next: read the status and the interrupt setup of %s (registers 0x1310 to 0x1319)\n", pon.name);
+-	problem = spmi_read(&pon, REG_RT_STATUS, r, 8);
+-	if (problem == NULL) {
+-		problem = spmi_read(&pon, REG_INT_LATCHED, more, 2);
+-	}
++	uint8_t status, config[5], irq[2];
++
++	printf("buttons: next: read the status of %s (register 0x%02x10)\n", pon.name, pon.id & 0xff);
++	problem = spmi_read(&pon, REG_RT_STATUS, &status, 1);
+ 	if (problem != NULL) {
+ 		printf("buttons: %s: %s\n", pon.name, problem);
+ 		return;
+ 	}
+-	printf("buttons: power-on block: status %#x (power %s, volume down %s); interrupts: edge %#x, high %#x, low %#x, "
+-	    "enabled %#x, latched %#x, pending %#x\n", r[0], (r[0] & PON_KPDPWR) ? "HELD" : "released",
+-	    (r[0] & PON_RESIN) ? "HELD" : "released", r[REG_INT_SET_TYPE - REG_RT_STATUS], r[REG_INT_POLARITY_HIGH - REG_RT_STATUS],
+-	    r[REG_INT_POLARITY_LOW - REG_RT_STATUS], r[REG_INT_ENABLED - REG_RT_STATUS], more[0], more[1]);
+ 	power.usable = volume_down.usable = true;
+-	power.last = r[0] & PON_KPDPWR;
+-	volume_down.last = r[0] & PON_RESIN;
++	power.last = status & pon_power_mask;
++	volume_down.last = status & pon_resin_mask;
++	printf("buttons: power-on block: status %#x (power %s, volume down %s)\n", status,
++	    power.last ? "HELD" : "released", volume_down.last ? "HELD" : "released");
++	problem = spmi_read(&pon, REG_INT_SET_TYPE, config, sizeof(config));
++	if (problem == NULL) {
++		problem = spmi_read(&pon, REG_INT_LATCHED, irq, sizeof(irq));
++	}
++	if (problem == NULL) {
++		printf("buttons: power-on interrupts: edge %#x, high %#x, low %#x, enabled %#x, latched %#x, pending %#x\n",
++		    config[0], config[REG_INT_POLARITY_HIGH - REG_INT_SET_TYPE], config[REG_INT_POLARITY_LOW - REG_INT_SET_TYPE],
++		    config[REG_INT_ENABLED - REG_INT_SET_TYPE], irq[0], irq[REG_INT_PENDING - REG_INT_LATCHED]);
++	} else {
++		printf("buttons: %s interrupt status: %s\n", pon.name, problem);
++	}
+ }
+ 
+ /* Step 4 for the pin: it is volume up only if it is an input with a pull-up, and switched on. */
+ static void
+-pin_input(void)
++pin_input(int mode_shift)
+ {
+ 	const char *problem;
+ 	uint8_t c[8], status = 0;
+ 	unsigned mode, pull;
+ 
+-	printf("buttons: next: read the setup and the level of %s (registers 0x8d40 to 0x8d47, 0x8d10)\n", pin.name);
++	printf("buttons: next: read the setup and the level of %s (registers 0x%02x40 to 0x%02x47, 0x%02x10)\n",
++	    pin.name, pin.id & 0xff, pin.id & 0xff, pin.id & 0xff);
+ 	problem = spmi_read(&pin, GPIO_REG_MODE, c, 8);
+ 	if (problem == NULL) {
+ 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
+@@ -421,10 +524,10 @@
+ 		printf("buttons: %s: %s\n", pin.name, problem);
+ 		return;
+ 	}
+-	mode = c[0] & 3;
++	mode = (c[0] >> mode_shift) & (mode_shift == 0 ? 3 : 7);
+ 	pull = c[GPIO_REG_PULL - GPIO_REG_MODE] & 7;
+ 	printf("buttons: volume up's pin: mode %u (%s), supply %u, pull %u (%s), %s; registers 0x40.. = %02x %02x %02x %02x %02x %02x "
+-	    "%02x %02x; level %s\n", mode, mode == 0 ? "input" : mode == 1 ? "output" : mode == 2 ? "input and output" : "analog",
++	    "%02x %02x; level %s\n", mode, mode == 0 ? "input" : mode == 1 ? "output" : mode == 2 ? "input and output" : "other",
+ 	    c[GPIO_REG_SUPPLY - GPIO_REG_MODE] & 7, pull, pull < 4 ? "up" : pull == 4 ? "down" : "none",
+ 	    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+ 	    (status & GPIO_LEVEL) ? "high (released)" : "LOW (held)");
+@@ -450,48 +553,52 @@
+ static void
+ buttons_thread(void *parameter, __unused wait_result_t result)
+ {
+-	uint32_t steps = (uint32_t)(uintptr_t)parameter, version, channels;
+-	bool pon_known, pin_known;
++	uint32_t steps = (uint32_t)(uintptr_t)parameter;
++	uint32_t lmi_touch = 0;
++	int pon_subtype, pin_subtype, mode_shift;
++	bool lmi;
++
++	PE_parse_boot_argn("lmi_touch", &lmi_touch, sizeof(lmi_touch));
++	lmi = lmi_touch != 0;
++	select_peripherals(lmi);
++	printf("buttons: %s profile (%s, %s)\n", lmi ? "lmi" : "redwood", pon.name, pin.name);
+ 
+ 	printf("buttons: step 1: map the PMIC arbiter (%#lx, %#lx, %#lx) and read its version\n", ARB_CORE_PHYS, ARB_CNFG_PHYS,
+ 	    ARB_OBSERVER_PHYS);
+-	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
+-	arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
+-	arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
+-	version = rd(arb_core + ARB_VERSION);
+-	channels = rd(arb_core + ARB_FEATURES) & 0x7ff;
+-	printf("buttons: PMIC arbiter version %#x, %u channels\n", version, channels);
+-	if (version < ARB_VERSION_5 || version >= ARB_VERSION_7) {
+-		printf("buttons: this driver knows version 5 of the arbiter only: no buttons\n");
++	if (!redwood_spmi_map(&buttons_spmi)) {
++		printf("buttons: PMIC arbiter unavailable or unsupported (version %#x)\n", buttons_spmi.version);
+ 		goto out;
+ 	}
+-	if (channels == 0 || channels > ARB_MAX_CHANNELS) {
+-		channels = ARB_MAX_CHANNELS;
+-	}
++	printf("buttons: PMIC arbiter version %#x, %u channels\n", buttons_spmi.version, buttons_spmi.channels);
+ 	if (steps < 2) {
+ 		goto out;
+ 	}
+ 
+ 	printf("buttons: step 2: look through the arbiter's table for the channels of the two peripherals\n");
+-	find_channel(&pon, channels);
+-	find_channel(&pin, channels);
++	find_channel(&pon);
++	find_channel(&pin);
+ 	if (steps < 3) {
+ 		goto out;
+ 	}
+ 
+ 	printf("buttons: step 3: the first transfers on the SPMI bus\n");
+-	pon_known = identify(&pon, PON_TYPE, PON_SUBTYPE_HLOS, PON_SUBTYPE_HLOS);
+-	pin_known = identify(&pin, GPIO_TYPE, GPIO_SUBTYPE_LV, GPIO_SUBTYPE_MV_VIN3);
++	pon_subtype = identify(&pon, PON_TYPE);
++	pin_subtype = identify(&pin, GPIO_TYPE);
++	mode_shift = gpio_mode_shift(pin_subtype);
+ 	if (steps < 4) {
+ 		goto out;
+ 	}
+ 
+ 	printf("buttons: step 4: how the keys' inputs are set up\n");
+-	if (pon_known) {
++	if (pon_subtype_supported(lmi, pon_subtype)) {
+ 		pon_inputs();
+-	}
+-	if (pin_known) {
+-		pin_input();
++	} else if (pon_subtype >= 0) {
++		printf("buttons: %s: unsupported subtype %#x\n", pon.name, pon_subtype);
++	}
++	if (mode_shift >= 0) {
++		pin_input(mode_shift);
++	} else if (pin_subtype >= 0) {
++		printf("buttons: %s: unsupported subtype %#x\n", pin.name, pin_subtype);
+ 	}
+ 	if (!power.usable && !volume_up.usable) {
+ 		printf("buttons: nothing that can be read: no buttons\n");
+@@ -537,10 +644,7 @@
+ 	uint32_t enabled = 0, steps = 5;
+ 	thread_t thread;
+ 
+-	/*
+-	 * On with the touch screen (the phone, somebody at it) unless buttons=0 says otherwise: a hand
+-	 * has pressed all three keys and each press and release was read as it was made.
+-	 */
++	/* On with the touchscreen unless the boot arguments explicitly set buttons. */
+ 	if (!PE_parse_boot_argn("buttons", &enabled, sizeof(enabled))) {
+ 		uint32_t touch_screen = 0;
+ 
+diff --git a/xnu/files/bsd/dev/redwood_spmi.h b/xnu/files/bsd/dev/redwood_spmi.h
+new file mode 100644
+--- /dev/null
++++ b/xnu/files/bsd/dev/redwood_spmi.h
+@@ -0,0 +1,18 @@
++#ifndef _REDWOOD_SPMI_H_
++#define _REDWOOD_SPMI_H_
++
++#include <mach/mach_types.h>
++#include <stdint.h>
++
++/* Read transactions through the SPMI v5 observer for execution environment 0. */
++struct redwood_spmi {
++	vm_offset_t core, cnfg, observer;
++	uint32_t version, channels;
++};
++
++bool redwood_spmi_map(struct redwood_spmi *arb);
++int redwood_spmi_find_channel(const struct redwood_spmi *arb, uint16_t id, const char *name);
++const char *redwood_spmi_read(const struct redwood_spmi *arb, unsigned channel,
++    uint8_t reg, uint8_t *bytes, uint32_t count, uint64_t *taken_ns);
++
++#endif
+diff --git a/xnu/files/bsd/sys/redwood_input.h b/xnu/files/bsd/sys/redwood_input.h
+--- a/xnu/files/bsd/sys/redwood_input.h
++++ b/xnu/files/bsd/sys/redwood_input.h
+@@ -45,13 +45,13 @@
+ void redwood_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void redwood_ufs_report(const char *when); /* where reading the storage has spent its time so far */
+ bool redwood_ufs_dev(dev_t dev);           /* one of the storage's devices */
+-void redwood_battery_init(void);        /* boot-arg battery=1: Qualcomm UEFI charger state shared by xnuloader */
++void redwood_battery_init(void);        /* lmi fuel gauge or, with battery=1 on redwood, the xnuloader cache */
+ int redwood_battery_temperature(void);  /* the battery's temperature in C, -273 while it is not known */
+ /* one transfer at a time through the PMIC arbiter for this system (bsd/dev/redwood_buttons.c) */
+ void redwood_spmi_lock(void);
+ void redwood_spmi_unlock(void);
+ /*
+- * How the battery is, as the audio DSP's battery manager says (bsd/dev/redwood_adsp.c, with adsp=1):
++ * Battery values from the lmi fuel gauge or the audio DSP battery manager:
+  * handed to bsd/dev/redwood_battery.c, which keeps it for the sysctls kern.redwood.battery_* and
+  * passes it on to iokit/Kernel/RedwoodBattery.cpp, the power source that iOS reads. The structure
+  * is repeated there (this header is not seen from iokit/), and `size` tells whether the two agree.
+@@ -61,10 +61,10 @@
+ 	int32_t percent_hundredths;     /* the charge, 0..10000 */
+ 	int32_t voltage_uv;
+ 	int32_t current_ua;             /* more than 0 while the battery takes charge */
+-	int32_t temperature_hundredths; /* of a degree Celsius */
++	int32_t temperature_hundredths; /* of a degree Celsius, -27300 when unavailable */
+ 	int32_t present;                /* 1 if there is a battery */
+-	int32_t external;               /* 1 if a charger or a computer is on the USB port */
+-	int32_t status;                 /* Linux's POWER_SUPPLY_STATUS_*: 1 charging, 2 discharging, 3 not charging, 4 full */
++	int32_t external;               /* 1 attached, 0 detached, -1 unknown */
++	int32_t status;                 /* POWER_SUPPLY_STATUS_*: 0 unknown, 1 charging, 2 discharging, 3 not charging, 4 full */
+ 	int32_t charge_uah, full_uah, design_uah, cycles;      /* 0 when not known (yet) */
+ 	int32_t usb_type;               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 a computer's port, 2 a charger, ... */
+ 	int32_t usb_voltage_uv, usb_current_ua;                 /* what the port gives */
+diff --git a/xnu/files/iokit/Kernel/RedwoodBattery.cpp b/xnu/files/iokit/Kernel/RedwoodBattery.cpp
+--- a/xnu/files/iokit/Kernel/RedwoodBattery.cpp
++++ b/xnu/files/iokit/Kernel/RedwoodBattery.cpp
+@@ -9,10 +9,8 @@
+  * and everything else follows from that: the status bar's battery, the lock screen's "Charging",
+  * the Batteries widget, Settings > Battery.
+  *
+- * What the values are comes from the audio DSP's battery manager (bsd/dev/redwood_adsp.c,
+- * with adsp=1, unless battmgr=0), by way of bsd/dev/redwood_battery.c, which calls
+- * RedwoodBatteryReport() with every reading; the first one makes the service. Nothing here asks
+- * the charger anything or tells it anything.
++ * bsd/dev/redwood_battery.c supplies readings from the lmi fuel gauge or Redwood's
++ * audio DSP battery manager. The first valid report makes the service.
+  *
+  * As on Apple's newer batteries, CurrentCapacity is the percentage that the fuel gauge shows (and
+  * MaxCapacity 100); the charges in mAh are AppleRawCurrentCapacity, AppleRawMaxCapacity (what the
+@@ -116,21 +114,27 @@
+ RedwoodBattery::report(const struct redwood_battery_state * b)
+ {
+ 	int percent = (b->percent_hundredths + 50) / 100;
+-	bool charging = b->external && b->status == 1;          /* POWER_SUPPLY_STATUS_CHARGING */
++	bool charging = b->external > 0 && b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
+ 
+ 	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+ 	setBatteryInstalled(b->present != 0);
+-	setExternalConnected(b->external != 0);
+-	setExternalChargeCapable(b->external != 0);
+-	setIsCharging(charging);
+-	flag("FullyCharged", b->external && (b->status == 4 || percent == 100));    /* POWER_SUPPLY_STATUS_FULL */
+-	flag("AppleRawExternalConnected", b->external != 0);
++	if (b->external >= 0) {
++		setExternalConnected(b->external != 0);
++		setExternalChargeCapable(b->external != 0);
++		flag("AppleRawExternalConnected", b->external != 0);
++	}
++	if (b->status != 0) {
++		setIsCharging(charging);
++		flag("FullyCharged", b->external > 0 && (b->status == 4 || percent == 100));
++	}
+ 	setCurrentCapacity((unsigned) percent);
+ 	setMaxCapacity(100);
+ 	setVoltage((unsigned) (b->voltage_uv / 1000));
+ 	setAmperage(b->current_ua / 1000);
+ 	number("InstantAmperage", b->current_ua / 1000);
+-	number("Temperature", b->temperature_hundredths);
++	if (b->temperature_hundredths != -27300) {
++		number("Temperature", b->temperature_hundredths);
++	}
+ 	if (b->charge_uah > 0) {
+ 		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
+ 	}
+@@ -145,7 +149,7 @@
+ 		setCycleCount((unsigned) b->cycles);
+ 	}
+ 
+-	if (b->external) {
++	if (b->external > 0 && b->usb_voltage_uv > 0 && b->usb_current_ua > 0) {
+ 		OSDictionary * adapter = OSDictionary::withCapacity(6);
+ 		long long mv = b->usb_voltage_uv / 1000, ma = b->usb_current_ua / 1000;
+ 		OSNumber * n;
+@@ -171,7 +175,7 @@
+ 			object(kIOPMPSAdapterDetailsKey, adapter);
+ 			adapter->release();
+ 		}
+-	} else {
++	} else if (b->external == 0) {
+ 		OSDictionary * none = OSDictionary::withCapacity(1);
+ 		OSNumber * n = OSNumber::withNumber(0ULL, 32);    /* kIOPSFamilyCodeDisconnected */
+ 
+@@ -223,7 +227,8 @@
+ 		made->registerService();
+ 		battery = made;
+ 		IOLog("RedwoodBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
+-		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
++		    b->external < 0 || b->status == 0 ? "charger state unknown" :
++		    b->external > 0 ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
+ 		return;
+ 	}
+ 	battery->report(b);

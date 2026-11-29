@@ -10,6 +10,29 @@ Wi-Fi 首扫启动慢和文件 App 浏览空白仍在排查。[查看实测摘�
 
 面向 Xiaomi Redmi K30 Pro（lmi / SM8250）运行 HackiOS / XNU / iOS 16.5 的源码与处理原理。公开 UEFI 平台移植、FT3518 / HID 触控、Adreno 650 / Mesa Freedreno，以及截至 v80 的完整帧 GPU 复制、缓存所有权、CPU 请求与异步 DPU 显示工具。
 
+## 源码导航
+
+### v81 硬件修复
+
+| 功能 | 源码与验证 |
+| --- | --- |
+| Wi-Fi 联网 | [系统能力位补丁](patches/lmi-wifi-mixed-cipher-capabilities.patch) · [站点驱动补丁](patches/lmi-wifi-mixed-cipher-driver.patch) · [实机记录](docs/STATUS-2026-11-29.zh-CN.md#家庭-wi-fi-入网) |
+| 实体按键 | [按键与电池补丁](patches/lmi-buttons-battery.patch) · [按键实机记录](docs/STATUS-2026-11-29.zh-CN.md#实体按键) |
+| 电池电量 | [按键与电池补丁](patches/lmi-buttons-battery.patch) · [电量实机记录](docs/STATUS-2026-11-29.zh-CN.md#电池电量) |
+
+[应用补丁与运行离线检查](docs/STATUS-2026-11-29.zh-CN.md#应用补丁)
+
+### 显示、触控与构建参考
+
+| 内容 | 入口 |
+| --- | --- |
+| v80 异步呈现 | [实现](tools/lmi-display-async-v80.c) · [接口](tools/lmi-display-async-v80.h) · [构建器](tools/build-lmi-display-async-v80.py) |
+| 并发与原生代码检查 | [主机测试](tools/check-lmi-display-async-v80.c) · [ARM64检查](tools/check-lmi-display-async-v80-native.py) · [独立审查](tools/review-lmi-display-async-v80-v2.py) |
+| 实机准入与分析 | [准入](tools/lmi_display_v80_policy.py) · [分析器](tools/analyze-lmi-display-v80.py) · [实机摘要](evidence/v80-touch-gpu.json) |
+| 触控与 GPU | [触控](docs/TOUCH.zh-CN.md) · [GPU](docs/GPU.zh-CN.md) · [v72](docs/V72.zh-CN.md) |
+| UEFI 移植 | [移植方法](docs/UEFI.zh-CN.md) · [平台overlay](uefi/mu-silicium-overlay/) |
+| 构建与许可 | [构建说明](docs/BUILD.zh-CN.md) · [来源与许可](NOTICE.md) |
+
 ## v80 显示基线（2026-10-28）
 
 - **异步 DPU 提交**：独立内核线程负责 DPU 完成轮询和提交。呈现线程生成完整自有目标后发布，保留原源表面释放与生产者退休顺序。
@@ -31,23 +54,9 @@ Wi-Fi 首扫启动慢和文件 App 浏览空白仍在排查。[查看实测摘�
 | 触控 | 继承v72改动；v72同触点上报间隔中位约10.2ms，v80未重新测量触控到光子延迟 |
 | 恢复 | 返回Android，原boot/dtbo哈希一致，无panic记录 |
 | 整体验证 | **INCOMPLETE**：新严格准入通过，冻结旧HFI DCVS请求断言仍失败 |
-| 动画性能与Wi-Fi | 尚无屏幕实测动画FPS或受控跨版提升倍数；Wi-Fi未集成 |
+| 动画性能 | 尚无屏幕实测动画 FPS 或受控跨版提升倍数 |
 
 DPU异步计数中的 `pending=18446744073709551615` 是有符号 `-1`（无待提交槽）的无符号日志表示，与GPU复制的pending计数不同。提交780次不能写成完成780次；最终扫描完成与物理显示重叠没有独立测量。
-
-## 源码导航
-
-| 内容 | 入口 |
-| --- | --- |
-| Wi-Fi 联网 | [能力位补丁](patches/lmi-wifi-mixed-cipher-capabilities.patch) · [实机记录](docs/STATUS-2026-11-29.zh-CN.md#家庭-wi-fi-入网) |
-| 实体按键 | [音量键和电源键实机记录](docs/STATUS-2026-11-29.zh-CN.md#实体按键) |
-| 电池电量 | [电量显示实机记录](docs/STATUS-2026-11-29.zh-CN.md#电池电量) |
-| v80异步呈现 | [实现](tools/lmi-display-async-v80.c) · [接口](tools/lmi-display-async-v80.h) · [构建器](tools/build-lmi-display-async-v80.py) |
-| 并发与原生代码检查 | [主机测试](tools/check-lmi-display-async-v80.c) · [ARM64检查](tools/check-lmi-display-async-v80-native.py) · [独立审查](tools/review-lmi-display-async-v80-v2.py) |
-| 实机准入与分析 | [准入](tools/lmi_display_v80_policy.py) · [分析器](tools/analyze-lmi-display-v80.py) · [实机摘要](evidence/v80-touch-gpu.json) |
-| 触控与GPU | [触控](docs/TOUCH.zh-CN.md) · [GPU](docs/GPU.zh-CN.md) · [v72](docs/V72.zh-CN.md) |
-| UEFI移植 | [移植方法](docs/UEFI.zh-CN.md) · [平台overlay](uefi/mu-silicium-overlay/) |
-| 构建与许可 | [构建说明](docs/BUILD.zh-CN.md) · [来源与许可](NOTICE.md) |
 
 ## 离线复现
 
